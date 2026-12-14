@@ -71,6 +71,7 @@ data class PvpVideoState(
     val status: PvpVideoStatus = PvpVideoStatus.IDLE,
     val mediaFlowing: Boolean = false,
     val peerMediaFlowing: Boolean = false,
+    val dataChannelOpen: Boolean = false,
     val inboundFps: Int = 0,
     val inboundKbps: Int = 0,
     val frameWidth: Int = 0,

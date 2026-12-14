@@ -4,9 +4,13 @@ import android.content.Context
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.util.Base64
+import android.util.Log
 import androidx.camera.core.ImageProxy
+import com.example.vigil.BuildConfig
 import com.example.vigil.model.PvpVideoState
 import com.example.vigil.model.PvpVideoStatus
+import com.google.gson.Gson
 import com.google.gson.JsonObject
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -34,6 +38,7 @@ import org.webrtc.SurfaceViewRenderer
 import org.webrtc.VideoFrame
 import org.webrtc.VideoSource
 import org.webrtc.VideoTrack
+import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.util.ArrayDeque
 import java.util.Collections
@@ -43,6 +48,8 @@ import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.zip.Deflater
+import java.util.zip.Inflater
 import kotlin.math.roundToInt
 
 /**
@@ -74,6 +81,10 @@ class PvpVideoCall(
     /** Luồng trạng thái video WebRTC (IDLE / CONNECTING / CONNECTED_P2P / CONNECTED_RELAY / FAILED, FPS, Kbps). */
     val videoState: StateFlow<PvpVideoState> = _videoState.asStateFlow()
 
+    /** Bộ lắng nghe gói tin trò chơi JSON nhận qua WebRTC DataChannel (`state`, `forfeit`, `end`, `rtc_flowing`, `ping`, `pong`). */
+    @Volatile
+    var onGameMessage: ((JsonObject) -> Unit)? = null
+
     private val closed = AtomicBoolean(false)
     private val started = AtomicBoolean(false)
 
@@ -86,15 +97,21 @@ class PvpVideoCall(
     private val copyLock = Any()
     private val rendererLock = Any()
     private val poolLock = Any()
+    private val dataChannelLock = Any()
 
-    // Khởi tạo vai trò OFFERER / ANSWERER theo thứ tự từ điển tên người chơi (hòa tên → so deviceId)
+    // Khởi tạo vai trò OFFERER / ANSWERER:
+    // - Khi biết remoteDeviceId (luôn có ở phòng cloud `vigil_room_`): so sánh deviceId trước (id nhỏ hơn = offerer).
+    // - Khi không biết remoteDeviceId (phòng LAN server): mới lùi về so sánh tên người chơi (hòa tên → chờ peerDevId trong offer).
+    private val localDev = localDeviceId.trim()
+    private val remoteDev = remoteDeviceId.trim()
+    private val hasKnownRemoteDeviceId = localDev.isNotEmpty() && remoteDev.isNotEmpty() && localDev != remoteDev
     private val localLower = localUsername.trim().lowercase()
     private val remoteLower = remoteUsername.trim().lowercase()
     private var roleAmbiguous: Boolean =
-        (remoteLower.isEmpty() || localLower == remoteLower) && remoteDeviceId.isBlank()
+        !hasKnownRemoteDeviceId && (remoteLower.isEmpty() || localLower == remoteLower)
     private var isOfferer: Boolean = when {
+        hasKnownRemoteDeviceId -> localDev < remoteDev
         remoteLower.isNotEmpty() && localLower != remoteLower -> localLower < remoteLower
-        remoteDeviceId.isNotBlank() -> localDeviceId < remoteDeviceId
         else -> true
     }
 
@@ -103,6 +120,7 @@ class PvpVideoCall(
     private var eglBase: EglBase? = null
     private var factory: PeerConnectionFactory? = null
     private var peerConnection: PeerConnection? = null
+    private var gameDataChannel: DataChannel? = null
     @Volatile
     private var videoSource: VideoSource? = null
     private var localVideoTrack: VideoTrack? = null
@@ -122,7 +140,10 @@ class PvpVideoCall(
     private var lastOfferSdp: String? = null
     private var lastAppliedOfferSdp: String? = null
     private var lastAppliedOfferUfrag: String? = null
+    private var applyingOfferSdp: String? = null
     private var lastAnswerSdp: String? = null
+    private var lastAppliedAnswerUfrag: String? = null
+    private var applyingAnswerUfrag: String? = null
     private var offerGeneration: Int = 0
     private var iceRestartCount: Int = 0
     private var lastOffererIceRestartMs: Long = -1L
@@ -130,11 +151,14 @@ class PvpVideoCall(
 
     private val pendingRemoteIceCandidates = ArrayList<IceCandidate>()
     private val cachedLocalIceCandidates = ArrayList<IceCandidate>()
+    private val seenRemoteIceKeys = HashSet<String>()
 
     // Các bộ hẹn giờ định kỳ
     private var offerResendFuture: ScheduledFuture<*>? = null
     private var disconnectedTimerFuture: ScheduledFuture<*>? = null
     private var statsFuture: ScheduledFuture<*>? = null
+    private var mediaFlowingResendFuture: ScheduledFuture<*>? = null
+    private var peerFlowingExpiryFuture: ScheduledFuture<*>? = null
 
     // Biến tính delta FPS, Kbps và trạng thái luồng khung hình thực tế (mediaFlowing) trong getStats mỗi 1 giây
     private var prevStatsTimeMs: Long = -1L
@@ -142,7 +166,11 @@ class PvpVideoCall(
     private var prevBytesReceived: Long = -1L
     private var lastFrameIncreaseTimeMs: Long = -1L
     private var lastSentMediaFlowing: Boolean = false
+    private var localMediaFlowingSeq: Long = 0L
+    private var mediaFlowingTimerGen: Long = 0L
     private var peerMediaFlowing: Boolean = false
+    private var lastPeerMediaFlowingSeq: Long = 0L
+    private var peerFlowingRefreshToken: Long = 0L
 
     // Pool tái sử dụng bộ đệm I420 trực tiếp theo kích thước (w x h) để giảm rác bộ nhớ GC ở 30 FPS
     private class I420PoolEntry(
@@ -197,7 +225,8 @@ class PvpVideoCall(
     }
 
     /**
-     * Nhận gói tin báo hiệu WebRTC (`rtc_offer`, `rtc_answer`, `rtc_ice`, `rtc_restart`, `rtc_flowing`) từ [PvpSocket].
+     * Nhận gói tin báo hiệu WebRTC (`rtc_offer`, `rtc_answer`, `rtc_ice`, `rtc_restart`, `rtc_flowing`)
+     * từ [PvpSocket] hoặc [PvpCloudRelay]. Hỗ trợ cả trường `sdp` thuần lẫn `z` (Deflate raw + Base64).
      */
     fun onSignal(message: JsonObject) {
         if (closed.get()) return
@@ -206,13 +235,13 @@ class PvpVideoCall(
             val type = message.get("t")?.takeIf { !it.isJsonNull }?.asString ?: return@runOnSignalThread
             when (type) {
                 "rtc_offer" -> {
-                    val sdp = message.get("sdp")?.takeIf { !it.isJsonNull }?.asString ?: return@runOnSignalThread
+                    val sdp = extractSdp(message) ?: return@runOnSignalThread
                     val peerDevId = message.get("d")?.takeIf { !it.isJsonNull }?.asString.orEmpty()
                     handleIncomingOffer(sdp, peerDevId)
                 }
 
                 "rtc_answer" -> {
-                    val sdp = message.get("sdp")?.takeIf { !it.isJsonNull }?.asString ?: return@runOnSignalThread
+                    val sdp = extractSdp(message) ?: return@runOnSignalThread
                     handleIncomingAnswer(sdp)
                 }
 
@@ -240,7 +269,32 @@ class PvpVideoCall(
                     val flowing = runCatching {
                         message.get("v")?.takeIf { !it.isJsonNull }?.asBoolean
                     }.getOrNull() ?: return@runOnSignalThread
+                    val seq = runCatching {
+                        message.get("q")?.takeIf { !it.isJsonNull }?.asLong
+                    }.getOrNull()
+                    if (seq != null) {
+                        if (seq <= lastPeerMediaFlowingSeq) return@runOnSignalThread
+                        lastPeerMediaFlowingSeq = seq
+                    }
+                    peerFlowingExpiryFuture?.cancel(false)
+                    peerFlowingExpiryFuture = null
                     peerMediaFlowing = flowing
+                    if (flowing) {
+                        val token = ++peerFlowingRefreshToken
+                        if (!closed.get() && !signalExecutor.isShutdown) {
+                            peerFlowingExpiryFuture = runCatching {
+                                signalExecutor.schedule({
+                                    if (!closed.get() && peerMediaFlowing && peerFlowingRefreshToken == token) {
+                                        peerMediaFlowing = false
+                                        peerFlowingExpiryFuture = null
+                                        updateVideoState { it.copy(peerMediaFlowing = false) }
+                                    }
+                                }, PEER_FLOWING_EXPIRY_MS, TimeUnit.MILLISECONDS)
+                            }.getOrNull()
+                        }
+                    } else {
+                        ++peerFlowingRefreshToken
+                    }
                     updateVideoState { it.copy(peerMediaFlowing = flowing) }
                 }
             }
@@ -353,19 +407,43 @@ class PvpVideoCall(
     }
 
     /**
+     * Gửi một gói tin trò chơi JSON dạng UTF-8 text (`binary = false`) qua WebRTC DataChannel `"game"`.
+     * Chỉ trả về `true` khi kênh đang `OPEN`, bộ đệm gửi nhỏ hơn 64 KB và `send()` thành công.
+     */
+    fun sendGameMessage(json: String): Boolean {
+        if (closed.get() || json.isEmpty()) return false
+        val bytes = json.toByteArray(Charsets.UTF_8)
+        synchronized(dataChannelLock) {
+            if (closed.get()) return false
+            val dc = gameDataChannel ?: return false
+            return runCatching {
+                if (dc.state() != DataChannel.State.OPEN) return@runCatching false
+                if (dc.bufferedAmount() >= MAX_DATA_CHANNEL_BUFFERED_BYTES) return@runCatching false
+                val buffer = DataChannel.Buffer(ByteBuffer.wrap(bytes), false)
+                dc.send(buffer)
+            }.getOrDefault(false)
+        }
+    }
+
+    /**
      * Đóng phiên WebRTC và giải phóng toàn bộ tài nguyên đúng thứ tự:
-     * gỡ sink → dừng capturer/track/source → close/dispose PeerConnection → dispose Factory → release EglBase.
+     * gỡ sink → đóng/dispose DataChannel → dừng capturer/track/source → close/dispose PeerConnection → dispose Factory → release EglBase.
      * An toàn gọi lặp lại (idempotent) và gọi từ bất kỳ luồng nào.
      */
     fun close() {
         if (!closed.compareAndSet(false, true)) return
+        onGameMessage = null
 
         offerResendFuture?.cancel(false)
         disconnectedTimerFuture?.cancel(false)
         statsFuture?.cancel(false)
+        mediaFlowingResendFuture?.cancel(false)
+        peerFlowingExpiryFuture?.cancel(false)
         offerResendFuture = null
         disconnectedTimerFuture = null
         statsFuture = null
+        mediaFlowingResendFuture = null
+        peerFlowingExpiryFuture = null
 
         synchronized(rendererLock) {
             val r = attachedRenderer
@@ -427,10 +505,14 @@ class PvpVideoCall(
             val iceServers = ArrayList<PeerConnection.IceServer>().apply {
                 add(PeerConnection.IceServer.builder(STUN_SERVER_PRIMARY).createIceServer())
                 add(PeerConnection.IceServer.builder(STUN_SERVER_SECONDARY).createIceServer())
-                if (TURN_URL.isNotBlank()) {
-                    val turnBuilder = PeerConnection.IceServer.builder(TURN_URL)
-                    if (TURN_USER.isNotBlank()) turnBuilder.setUsername(TURN_USER)
-                    if (TURN_PASS.isNotBlank()) turnBuilder.setPassword(TURN_PASS)
+                val turnUrls = BuildConfig.TURN_URLS
+                    .split(",")
+                    .map { it.trim() }
+                    .filter { it.isNotEmpty() }
+                if (turnUrls.isNotEmpty()) {
+                    val turnBuilder = PeerConnection.IceServer.builder(turnUrls)
+                    if (BuildConfig.TURN_USER.isNotBlank()) turnBuilder.setUsername(BuildConfig.TURN_USER)
+                    if (BuildConfig.TURN_PASS.isNotBlank()) turnBuilder.setPassword(BuildConfig.TURN_PASS)
                     add(turnBuilder.createIceServer())
                 }
             }
@@ -448,6 +530,18 @@ class PvpVideoCall(
             }
             peerConnection = pc
             videoSender = pc.addTrack(track, listOf(STREAM_ID))
+            val dcInit = DataChannel.Init().apply {
+                negotiated = true
+                id = GAME_DATA_CHANNEL_ID
+                ordered = true
+            }
+            val dc = runCatching { pc.createDataChannel(GAME_DATA_CHANNEL_LABEL, dcInit) }.getOrNull()
+            if (dc != null) {
+                synchronized(dataChannelLock) {
+                    gameDataChannel = dc
+                }
+                registerDataChannelObserver(dc)
+            }
             initializedPeerConnection = true
 
             // Nếu UI đã gắn sẵn renderer trước khi EglBase sẵn sàng, khởi tạo ngay trên Main thread
@@ -525,7 +619,7 @@ class PvpVideoCall(
                     PeerConnection.IceConnectionState.CLOSED -> {
                         disconnectedTimerFuture?.cancel(false)
                         disconnectedTimerFuture = null
-                        updateVideoState { it.copy(mediaFlowing = false) }
+                        updateVideoState { it.copy(mediaFlowing = false, dataChannelOpen = false) }
                     }
 
                     else -> {}
@@ -572,6 +666,49 @@ class PvpVideoCall(
         }
     }
 
+    private fun registerDataChannelObserver(dc: DataChannel) {
+        dc.registerObserver(object : DataChannel.Observer {
+            override fun onBufferedAmountChange(previousAmount: Long) {}
+
+            override fun onStateChange() {
+                if (closed.get()) return
+                runOnSignalThread {
+                    if (closed.get()) return@runOnSignalThread
+                    val isOpen = synchronized(dataChannelLock) {
+                        val current = gameDataChannel
+                        !closed.get() && current === dc && runCatching {
+                            current.state() == DataChannel.State.OPEN
+                        }.getOrDefault(false)
+                    }
+                    val wasOpen = _videoState.value.dataChannelOpen
+                    if (isOpen != wasOpen) {
+                        updateVideoState { it.copy(dataChannelOpen = isOpen) }
+                        if (isOpen && lastSentMediaFlowing) {
+                            sendMediaFlowingSignal(true)
+                        }
+                    }
+                }
+            }
+
+            override fun onMessage(buffer: DataChannel.Buffer?) {
+                if (closed.get()) return
+                val buf = buffer ?: return
+                if (buf.binary) return
+                val data = buf.data ?: return
+                val bytes = ByteArray(data.remaining())
+                data.get(bytes)
+                if (bytes.isEmpty()) return
+                val text = String(bytes, Charsets.UTF_8)
+                runOnSignalThread {
+                    if (closed.get()) return@runOnSignalThread
+                    val obj = runCatching { gson.fromJson(text, JsonObject::class.java) }.getOrNull()
+                        ?: return@runOnSignalThread
+                    onGameMessage?.invoke(obj)
+                }
+            }
+        })
+    }
+
     private fun attachRemoteTrack(track: VideoTrack) {
         synchronized(rendererLock) {
             if (closed.get()) return
@@ -612,11 +749,13 @@ class PvpVideoCall(
         val pc = peerConnection ?: return
         offerStarted = true
         answerReceived = false
+        applyingAnswerUfrag = null
         offerResendFuture?.cancel(false)
         offerResendFuture = null
         if (iceRestart) {
             lastOffererIceRestartMs = SystemClock.elapsedRealtime()
             cachedLocalIceCandidates.clear()
+            seenRemoteIceKeys.clear()
         }
 
         val gen = ++offerGeneration
@@ -659,7 +798,7 @@ class PvpVideoCall(
         val payload = JsonObject().apply {
             addProperty("t", "rtc_offer")
             addProperty("sdp", sdpText)
-            addProperty("d", localDeviceId)
+            addProperty("d", localDev)
         }
         sendSignal(payload.toString())
     }
@@ -668,9 +807,10 @@ class PvpVideoCall(
         val pc = peerConnection ?: return
 
         // Xử lý hòa tên người chơi bằng so sánh deviceId
-        if (roleAmbiguous && peerDevId.isNotBlank() && peerDevId != localDeviceId) {
+        val cleanPeerDev = peerDevId.trim()
+        if (roleAmbiguous && cleanPeerDev.isNotEmpty() && cleanPeerDev != localDev) {
             roleAmbiguous = false
-            isOfferer = localDeviceId < peerDevId
+            isOfferer = localDev < cleanPeerDev
             if (isOfferer) {
                 sendCurrentOfferNow()
                 return
@@ -696,10 +836,16 @@ class PvpVideoCall(
             }
         }
 
-        if (incomingUfrag != lastAppliedOfferUfrag) {
-            cachedLocalIceCandidates.clear()
+        if (sdp == applyingOfferSdp) {
+            return
         }
 
+        if (incomingUfrag != lastAppliedOfferUfrag) {
+            cachedLocalIceCandidates.clear()
+            seenRemoteIceKeys.clear()
+        }
+
+        applyingOfferSdp = sdp
         val gen = ++offerGeneration
         val applyRemoteOffer = Runnable {
             val activePc = peerConnection ?: return@Runnable
@@ -722,6 +868,7 @@ class PvpVideoCall(
                                         override fun onSetSuccess() {
                                             runOnSignalThread {
                                                 if (closed.get() || gen != offerGeneration) return@runOnSignalThread
+                                                applyingOfferSdp = null
                                                 lastAppliedOfferSdp = sdp
                                                 lastAppliedOfferUfrag = incomingUfrag
                                                 lastAnswerSdp = createdAnswer.description
@@ -729,10 +876,28 @@ class PvpVideoCall(
                                                 tuneVideoSender()
                                             }
                                         }
+
+                                        override fun onSetFailure(error: String?) {
+                                            runOnSignalThread {
+                                                if (applyingOfferSdp == sdp) applyingOfferSdp = null
+                                            }
+                                        }
                                     }, createdAnswer)
                                 }
                             }
+
+                            override fun onCreateFailure(error: String?) {
+                                runOnSignalThread {
+                                    if (applyingOfferSdp == sdp) applyingOfferSdp = null
+                                }
+                            }
                         }, buildVideoConstraints(iceRestart = false))
+                    }
+                }
+
+                override fun onSetFailure(error: String?) {
+                    runOnSignalThread {
+                        if (applyingOfferSdp == sdp) applyingOfferSdp = null
                     }
                 }
             }, remoteDesc)
@@ -757,14 +922,26 @@ class PvpVideoCall(
     private fun handleIncomingAnswer(sdp: String) {
         if (!isOfferer) return
         val pc = peerConnection ?: return
+        val incomingUfrag = extractIceUfrag(sdp)
+        // Bỏ qua answer trùng lặp khi đã ở trạng thái STABLE với cùng remote ufrag
+        if (pc.signalingState() == PeerConnection.SignalingState.STABLE &&
+            incomingUfrag != null &&
+            incomingUfrag == lastAppliedAnswerUfrag
+        ) {
+            return
+        }
         if (pc.signalingState() != PeerConnection.SignalingState.HAVE_LOCAL_OFFER) return
+        if (incomingUfrag != null && incomingUfrag == applyingAnswerUfrag) return
 
+        applyingAnswerUfrag = incomingUfrag
         val gen = offerGeneration
         val remoteDesc = SessionDescription(SessionDescription.Type.ANSWER, sdp)
         pc.setRemoteDescription(object : SimpleSdpObserver() {
             override fun onSetSuccess() {
                 runOnSignalThread {
                     if (closed.get() || gen != offerGeneration) return@runOnSignalThread
+                    applyingAnswerUfrag = null
+                    lastAppliedAnswerUfrag = incomingUfrag
                     answerReceived = true
                     offerResendFuture?.cancel(false)
                     offerResendFuture = null
@@ -777,6 +954,9 @@ class PvpVideoCall(
 
             override fun onSetFailure(error: String?) {
                 runOnSignalThread {
+                    if (applyingAnswerUfrag == incomingUfrag) {
+                        applyingAnswerUfrag = null
+                    }
                     if (closed.get() || gen != offerGeneration) return@runOnSignalThread
                     answerReceived = false
                     scheduleOfferResend()
@@ -787,6 +967,8 @@ class PvpVideoCall(
 
     private fun handleIncomingIce(candidate: IceCandidate) {
         val pc = peerConnection ?: return
+        val key = "${candidate.sdpMid.orEmpty()}|${candidate.sdpMLineIndex}|${candidate.sdp}"
+        if (!seenRemoteIceKeys.add(key)) return
         if (remoteDescriptionSet) {
             runCatching { pc.addIceCandidate(candidate) }
         } else if (pendingRemoteIceCandidates.size < MAX_CACHED_CANDIDATES) {
@@ -1002,29 +1184,71 @@ class PvpVideoCall(
         if (newFlowing != lastSentMediaFlowing) {
             lastSentMediaFlowing = newFlowing
             sendMediaFlowingSignal(newFlowing)
+            mediaFlowingResendFuture?.cancel(false)
+            val timerGen = ++mediaFlowingTimerGen
+            mediaFlowingResendFuture = if (!closed.get() && !signalExecutor.isShutdown) {
+                if (newFlowing) {
+                    runCatching {
+                        signalExecutor.scheduleWithFixedDelay({
+                            if (closed.get() || !lastSentMediaFlowing || mediaFlowingTimerGen != timerGen) {
+                                return@scheduleWithFixedDelay
+                            }
+                            sendMediaFlowingSignal(true)
+                        }, MEDIA_FLOWING_REFRESH_INTERVAL_MS, MEDIA_FLOWING_REFRESH_INTERVAL_MS, TimeUnit.MILLISECONDS)
+                    }.getOrNull()
+                } else {
+                    runCatching {
+                        signalExecutor.schedule({
+                            if (!closed.get() && !lastSentMediaFlowing && mediaFlowingTimerGen == timerGen) {
+                                sendMediaFlowingSignal(false)
+                            }
+                        }, MEDIA_FLOWING_RESEND_DELAY_MS, TimeUnit.MILLISECONDS)
+                    }.getOrNull()
+                }
+            } else {
+                null
+            }
         }
     }
 
     private fun sendMediaFlowingSignal(flowing: Boolean) {
         if (closed.get()) return
+        val seq = ++localMediaFlowingSeq
         val payload = JsonObject().apply {
             addProperty("t", "rtc_flowing")
             addProperty("v", flowing)
+            addProperty("q", seq)
         }
-        sendSignal(payload.toString())
+        val json = payload.toString()
+        if (sendGameMessage(json)) return
+        sendSignal(json)
     }
 
     private fun disposeNativeResources() {
         offerResendFuture?.cancel(false)
         disconnectedTimerFuture?.cancel(false)
         statsFuture?.cancel(false)
+        mediaFlowingResendFuture?.cancel(false)
+        peerFlowingExpiryFuture?.cancel(false)
         offerResendFuture = null
         disconnectedTimerFuture = null
         statsFuture = null
+        mediaFlowingResendFuture = null
+        peerFlowingExpiryFuture = null
 
         val pcToDispose = peerConnection
         peerConnection = null
         videoSender = null
+
+        synchronized(dataChannelLock) {
+            val dcToDispose = gameDataChannel
+            gameDataChannel = null
+            if (dcToDispose != null) {
+                runCatching { dcToDispose.unregisterObserver() }
+                runCatching { dcToDispose.close() }
+                runCatching { dcToDispose.dispose() }
+            }
+        }
 
         val trackToDispose: VideoTrack?
         val sourceToDispose: VideoSource?
@@ -1055,6 +1279,9 @@ class PvpVideoCall(
         }
         pendingRemoteIceCandidates.clear()
         cachedLocalIceCandidates.clear()
+        seenRemoteIceKeys.clear()
+        applyingAnswerUfrag = null
+        applyingOfferSdp = null
     }
 
     private fun borrowPoolEntry(width: Int, height: Int, chromaW: Int, chromaH: Int): I420PoolEntry {
@@ -1194,6 +1421,22 @@ class PvpVideoCall(
         }
     }
 
+    private fun extractSdp(message: JsonObject): String? {
+        val plain = message.get("sdp")?.takeIf { !it.isJsonNull }?.asString
+        if (!plain.isNullOrBlank()) return plain
+        val compressed = message.get("z")?.takeIf { !it.isJsonNull }?.asString
+        if (!compressed.isNullOrBlank()) {
+            val inflated = decompressSdp(compressed)
+            if (inflated.isNullOrBlank()) {
+                val type = message.get("t")?.takeIf { !it.isJsonNull }?.asString.orEmpty()
+                Log.w(TAG, "Ignoring $type: failed to decompress SDP (len=${compressed.length})")
+                return null
+            }
+            return inflated
+        }
+        return null
+    }
+
     private fun extractIceUfrag(sdp: String): String? {
         for (line in sdp.lineSequence()) {
             if (line.startsWith("a=ice-ufrag:")) {
@@ -1216,22 +1459,24 @@ class PvpVideoCall(
     }
 
     companion object {
+        private const val TAG = "PvpVideoCall"
         private const val STUN_SERVER_PRIMARY = "stun:stun.l.google.com:19302"
         private const val STUN_SERVER_SECONDARY = "stun:stun1.l.google.com:19302"
 
-        // Tùy chọn máy chủ TURN (để trống nếu chưa cấu hình — không thêm vào ICE servers)
-        const val TURN_URL: String = ""
-        const val TURN_USER: String = ""
-        const val TURN_PASS: String = ""
-
         private const val STREAM_ID = "vigil"
         private const val LOCAL_VIDEO_TRACK_ID = "vigil_video"
+        private const val GAME_DATA_CHANNEL_LABEL = "game"
+        private const val GAME_DATA_CHANNEL_ID = 0
+        private const val MAX_DATA_CHANNEL_BUFFERED_BYTES = 64L * 1024L
 
         private const val MAX_VIDEO_BITRATE_BPS = 1_200_000
         private const val MIN_VIDEO_BITRATE_BPS = 150_000
         private const val MAX_VIDEO_FRAMERATE = 30
 
         private const val OFFER_RESEND_INTERVAL_MS = 2000L
+        private const val MEDIA_FLOWING_RESEND_DELAY_MS = 2000L
+        private const val MEDIA_FLOWING_REFRESH_INTERVAL_MS = 3000L
+        private const val PEER_FLOWING_EXPIRY_MS = 7000L
         private const val ICE_DISCONNECTED_TIMEOUT_MS = 4000L
         private const val ICE_RESTART_COOLDOWN_MS = 4000L
         private const val STATS_INTERVAL_MS = 1000L
@@ -1242,6 +1487,60 @@ class PvpVideoCall(
         private const val NEUTRAL_CHROMA: Byte = 128.toByte()
 
         private val factoryInitialized = AtomicBoolean(false)
+        private val gson = Gson()
+
+        /** Nén SDP bằng raw Deflate (`BEST_COMPRESSION`, `nowrap=true`) rồi mã hóa Base64 (`NO_WRAP`). */
+        internal fun compressSdp(sdp: String): String? {
+            if (sdp.isEmpty()) return null
+            return runCatching {
+                val input = sdp.toByteArray(Charsets.UTF_8)
+                val deflater = Deflater(Deflater.BEST_COMPRESSION, true)
+                try {
+                    deflater.setInput(input)
+                    deflater.finish()
+                    val out = ByteArrayOutputStream(input.size)
+                    val buf = ByteArray(1024)
+                    while (!deflater.finished()) {
+                        val count = deflater.deflate(buf)
+                        if (count <= 0) {
+                            if (deflater.needsInput()) break
+                        } else {
+                            out.write(buf, 0, count)
+                        }
+                    }
+                    Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+                } finally {
+                    deflater.end()
+                }
+            }.getOrNull()
+        }
+
+        /** Giải mã Base64 và giải nén raw Inflate (`nowrap=true`) trả về chuỗi SDP gốc. */
+        internal fun decompressSdp(zBase64: String): String? {
+            if (zBase64.isBlank()) return null
+            return runCatching {
+                val compressed = Base64.decode(zBase64, Base64.DEFAULT)
+                if (compressed.isEmpty()) return@runCatching null
+                val inflater = Inflater(true)
+                try {
+                    inflater.setInput(compressed)
+                    val out = ByteArrayOutputStream(compressed.size * 3)
+                    val buf = ByteArray(1024)
+                    while (!inflater.finished()) {
+                        val count = inflater.inflate(buf)
+                        if (count <= 0) {
+                            if (inflater.needsInput() || inflater.needsDictionary()) break
+                        } else {
+                            out.write(buf, 0, count)
+                        }
+                    }
+                    if (!inflater.finished()) return@runCatching null
+                    String(out.toByteArray(), Charsets.UTF_8)
+                } finally {
+                    inflater.end()
+                }
+            }.getOrNull()
+        }
 
         private fun ensureFactoryInitialized(appContext: Context) {
             if (factoryInitialized.compareAndSet(false, true)) {

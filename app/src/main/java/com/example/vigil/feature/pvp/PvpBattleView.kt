@@ -380,8 +380,16 @@ internal fun PvpMessengerVideoBattleView(
 
                 val rtt = liveState.rttMs
                 val rttPart = if (liveState.connected && rtt >= 0) "$rtt ms" else "—"
-                val displayFps = if (isWebRtcFlowing) videoState.inboundFps else jpegInboundFps
-                val metricsText = "📶 $rttPart · 🎥 $displayFps fps"
+                val isCloudRoom = roomId.startsWith("vigil_room_")
+                val isCloudNegotiating = isCloudRoom &&
+                    !isWebRtcFlowing &&
+                    videoState.status != PvpVideoStatus.FAILED
+                val fpsPart = when {
+                    isWebRtcFlowing -> "${videoState.inboundFps} fps"
+                    isCloudNegotiating && jpegInboundFps == 0 -> "đang kết nối…"
+                    else -> "$jpegInboundFps fps"
+                }
+                val metricsText = "📶 $rttPart · 🎥 $fpsPart"
                 val rttColor = when {
                     !liveState.connected || rtt < 0 -> C.Muted
                     rtt < 120 -> C.Green

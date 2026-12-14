@@ -1,6 +1,26 @@
+import java.util.Properties
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.compose)
+}
+
+val localProperties = Properties().apply {
+    val file = rootProject.file("local.properties")
+    if (file.isFile) {
+        file.inputStream().use { load(it) }
+    }
+}
+
+fun localProp(key: String): String = localProperties.getProperty(key, "").trim()
+
+fun buildConfigString(value: String): String {
+    val escaped = value
+        .replace("\\", "\\\\")
+        .replace("\"", "\\\"")
+        .replace("\r", "")
+        .replace("\n", "")
+    return "\"$escaped\""
 }
 
 android {
@@ -17,6 +37,10 @@ android {
         versionName = "1.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+
+        buildConfigField("String", "TURN_URLS", buildConfigString(localProp("vigil.turn.urls")))
+        buildConfigField("String", "TURN_USER", buildConfigString(localProp("vigil.turn.user")))
+        buildConfigField("String", "TURN_PASS", buildConfigString(localProp("vigil.turn.pass")))
     }
 
     buildTypes {
@@ -30,6 +54,7 @@ android {
     }
     buildFeatures {
         compose = true
+        buildConfig = true
     }
 }
 

@@ -50,9 +50,9 @@ class PvpSocket(
     /** Luồng trạng thái thời gian thực (điểm, rep, góc khớp, khung hình JPEG, RTT, kết nối) an toàn đa luồng. */
     override val state: StateFlow<PvpLiveState> = _state.asStateFlow()
 
-    /** Bộ lắng nghe gói tin báo hiệu WebRTC (`rtc_offer`, `rtc_answer`, `rtc_ice`, `rtc_restart`) từ đối thủ. */
+    /** Bộ lắng nghe gói tin báo hiệu WebRTC (`rtc_offer`, `rtc_answer`, `rtc_ice`, `rtc_restart`, `rtc_flowing`) từ đối thủ. */
     @Volatile
-    var onSignal: ((JsonObject) -> Unit)? = null
+    override var onSignal: ((JsonObject) -> Unit)? = null
 
     private val stateSeq = AtomicInteger(0)
 
@@ -65,6 +65,7 @@ class PvpSocket(
 
     private var lastState: StateSnapshot? = null
     private var lastStateSentAtMs: Long = 0L
+    private var stateKeepAliveIntervalMs: Long = KEEP_ALIVE_MS
 
     private var scheduler: ScheduledExecutorService? = null
     private var keepAliveFuture: ScheduledFuture<*>? = null
@@ -87,6 +88,7 @@ class PvpSocket(
             reconnectExhaustedNotified = false
             lastState = null
             lastStateSentAtMs = 0L
+            stateKeepAliveIntervalMs = KEEP_ALIVE_MS
             stateSeq.set(0)
             _state.value = PvpLiveState()
 
@@ -200,15 +202,21 @@ class PvpSocket(
     }
 
     /**
-     * Gửi gói tin báo hiệu WebRTC (`rtc_offer`, `rtc_answer`, `rtc_ice`, `rtc_restart`) dạng JSON text thô.
-     * Chỉ truyền trên WebSocket server trực tiếp, không đi qua Cloud Relay ntfy.sh.
+     * Gửi gói tin báo hiệu WebRTC (`rtc_offer`, `rtc_answer`, `rtc_ice`, `rtc_restart`, `rtc_flowing`) dạng JSON text thô.
+     * Giữ nguyên SDP thuần (không nén) trên kênh WebSocket server trực tiếp.
      */
-    fun sendSignal(json: String): Boolean {
+    override fun sendSignal(json: String): Boolean {
         if (json.isBlank()) return false
         val ws = synchronized(lock) {
             if (closed) null else activeWs
         } ?: return false
         return ws.send(json)
+    }
+
+    override fun setStateKeepAliveIntervalMs(intervalMs: Long) {
+        synchronized(lock) {
+            stateKeepAliveIntervalMs = if (intervalMs > 0L) intervalMs else KEEP_ALIVE_MS
+        }
     }
 
     private fun openSocket() {
@@ -379,7 +387,7 @@ class PvpSocket(
         synchronized(lock) {
             if (closed) return
             val current = lastState ?: return
-            if (now - lastStateSentAtMs < KEEP_ALIVE_MS - 50L) return
+            if (now - lastStateSentAtMs < stateKeepAliveIntervalMs - 50L) return
             lastStateSentAtMs = now
             snapshot = current
             ws = activeWs

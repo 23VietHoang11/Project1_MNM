@@ -54,7 +54,7 @@ com.example.vigil
 │   ├── PvpTransport.kt      Giao diện chung cho tầng truyền tải PvP thời gian thực
 │   ├── PvpSocket.kt         Client WebSocket trực tiếp (/ws/pvp): điểm số, signaling WebRTC & JPEG dự phòng
 │   ├── PvpVideoCall.kt      Luồng video WebRTC 1v1 (24–30 FPS, mã hóa phần cứng, P2P/TURN)
-│   └── PvpCloudRelay.kt     Kênh dự phòng Cloud Relay (WebSocket ntfy.sh)
+│   └── PvpCloudRelay.kt     Kênh Cloud Relay (WebSocket ntfy.sh: điểm số `_s`, JPEG dự phòng `_v`, signaling WebRTC `_r`)
 ├── model/                   Các lớp dữ liệu (Item, Guild, UserProfile, PvpLiveState...)
 ├── pose/                    AI đếm rep (ML Kit): PoseCalculator, RepCounter
 └── ui/                      Theme + thành phần giao diện dùng chung
@@ -122,12 +122,22 @@ Màn tập luyện và PvP vẫn để toàn màn hình vì camera cần khung l
 
 - **Video bằng WebRTC (chất lượng tương đương Messenger/Zalo):**
   - Trước đây video gửi từng ảnh JPEG rời rạc (240×320, ≤9 FPS) qua WebSocket nên băng thông cao mà vẫn giật. Nay `network/PvpVideoCall.kt` dùng **WebRTC** (chỉ video, không xin quyền micro): nén luồng hình ảnh 640×480 ở **24–30 FPS** bằng **codec phần cứng** (VP8/H.264), truyền thẳng **P2P** giữa 2 máy nên độ trễ thấp, và **tự động thích ứng bitrate** (150 kbps – 1,2 Mbps, ưu tiên giữ mượt khung hình `MAINTAIN_FRAMERATE`) khi mạng yếu.
-- **WebSocket chỉ làm signaling + điểm số:**
-  - Kết nối WebSocket `/ws/pvp` (`PvpSocket`) giữ kết nối song công liên tục để truyền ngay các gói text JSON nhẹ: điểm số (`state`), bỏ cuộc (`forfeit`), kết thúc (`end`/`bye`/`peer_left`), đo độ trễ (`ping`/`pong`) và các gói **bắt tay WebRTC (signaling)** gồm `rtc_offer`, `rtc_answer`, `rtc_ice`, `rtc_restart` (server chỉ chuyển tiếp nguyên văn, không đổi giao thức server).
-  - Người chơi có `username` nhỏ hơn theo thứ tự từ điển (hòa tên → so `deviceId`) giữ vai trò OFFERER, tự gửi lại offer mỗi 2 giây cho tới khi nhận được answer và tự ICE restart tối đa 3 lần nếu mất kết nối.
-- **STUN so với TURN và tự quay về JPEG:**
-  - **STUN** (`stun.l.google.com:19302`, `stun1.l.google.com:19302`) giúp 2 máy tìm địa chỉ mạng công cộng để nối thẳng **P2P** — hoạt động tốt khi cùng Wi-Fi và trên đa số mạng 4G.
-  - Một số mạng 4G/NAT đối xứng khắt khe không thể xuyên thẳng P2P mà cần máy chủ trung chuyển **TURN** (`TURN_URL/TURN_USER/TURN_PASS` trong `PvpVideoCall`). Khi chưa cấu hình TURN hoặc WebRTC kết nối thất bại (hoặc đang chơi phòng cloud `vigil_room_` không có WebSocket), hệ thống **tự động quay về kênh dự phòng JPEG** (gửi khung JPEG nhị phân qua WebSocket với quy tắc drop-stale-frame, hoặc `PvpCloudRelay` qua `wss://ntfy.sh/<roomId>_s,<roomId>_v/ws`). Ngay khi WebRTC thông (`P2P`/`TURN`), app dừng hẳn việc nén và gửi JPEG.
+- **Signaling WebRTC cho cả phòng server lẫn phòng cloud (`vigil_room_`):**
+  - Với phòng server: kết nối WebSocket `/ws/pvp` (`PvpSocket`) giữ kết nối song công liên tục để truyền ngay các gói text JSON nhẹ: điểm số (`state`), bỏ cuộc (`forfeit`), kết thúc (`end`/`bye`/`peer_left`), đo độ trễ (`ping`/`pong`) và các gói **bắt tay WebRTC (signaling)** gồm `rtc_offer`, `rtc_answer`, `rtc_ice`, `rtc_restart`, `rtc_flowing` (giữ nguyên SDP thuần; server chỉ chuyển tiếp nguyên văn, không đổi giao thức server).
+  - Với phòng cloud `vigil_room_` (khi 2 điện thoại khác mạng như **4G + Wi-Fi** không chạm được server LAN nên ghép trận qua sảnh `ntfy.sh`): `PvpRepository` vẫn khởi tạo `PvpVideoCall` và định tuyến signaling qua `PvpCloudRelay` trên kênh mới `<roomId>_r`, ghép chung trong cùng 1 WebSocket `wss://ntfy.sh/<roomId>_s,<roomId>_v,<roomId>_r/ws` (gửi ngay không bị giới hạn tốc độ khung JPEG 250 ms). Vì `ntfy.sh` tự biến body > 4096 byte thành file đính kèm, `PvpCloudRelay` nén trường `sdp` của `rtc_offer`/`rtc_answer` bằng raw Deflate (`BEST_COMPRESSION`, `nowrap=true`) → Base64 vào trường `"z"` (bỏ `"sdp"`), phía nhận giải nén lại (và cả hai tầng nhận đều chấp nhận `"sdp"` hoặc `"z"`). Nếu JSON sau khi nén vẫn vượt 3500 byte, gói được tách thành các mảnh `rtc_chunk` (≤ 3000 ký tự/mảnh, gồm `id`, `n`, `of`, `p`) rồi ghép lại ở phía nhận (tự bỏ bộ mảnh chưa đủ sau 10 giây). Nhờ vậy 2 máy khác mạng (4G + Wi-Fi) vẫn nối thẳng video **P2P** 24–30 FPS thay vì kẹt ở JPEG.
+  - Quy tắc chọn vai trò đồng nhất cho cả phòng server và phòng cloud: người chơi có `username` (viết thường) nhỏ hơn giữ vai trò OFFERER (hòa tên → so `deviceId`), tự gửi lại offer mỗi 2 giây cho tới khi nhận được answer và tự ICE restart tối đa 3 lần nếu mất kết nối. Khi mở song song cả `PvpSocket` và `PvpCloudRelay`, signaling đi qua mọi kênh đang hoạt động và `PvpVideoCall` tự loại trùng lặp offer/answer/ICE.
+- **STUN, cấu hình TURN trong `local.properties` và tự quay về JPEG:**
+  - **STUN** (`stun.l.google.com:19302`, `stun1.l.google.com:19302`) giúp 2 máy tìm địa chỉ mạng công cộng để nối thẳng **P2P** — hoạt động tốt khi cùng Wi-Fi và trên đa số mạng 4G + Wi-Fi.
+  - Khi nhà mạng 4G/CGNAT chặn nối thẳng P2P (NAT đối xứng khắt khe), có thể cấu hình máy chủ trung chuyển **TURN** trong file `local.properties` ở thư mục gốc dự án (đã nằm trong `.gitignore`, tuyệt đối không commit thông tin đăng nhập):
+    ```properties
+    vigil.turn.urls=turn:host:3478?transport=udp,turns:host:443?transport=tcp
+    vigil.turn.user=<username>
+    vigil.turn.pass=<password>
+    ```
+    `app/build.gradle.kts` tự nạp 3 khóa trên vào `BuildConfig.TURN_URLS`, `BuildConfig.TURN_USER`, `BuildConfig.TURN_PASS` (mặc định rỗng `""`), và `PvpVideoCall` thêm 1 `IceServer` chứa toàn bộ danh sách URL khi không rỗng.
+  - Trong lúc WebRTC đang bắt tay ở phòng cloud (hoặc khi chưa cấu hình TURN mà mạng chặn P2P), hệ thống giữ kênh dự phòng JPEG (huy hiệu `JPEG`, hiện `đang kết nối…` thay cho `0 fps` khi đang đàm phán). Ngay khi luồng WebRTC thông cả hai chiều (`mediaFlowing` + `rtc_flowing` từ đối thủ), app dừng hẳn nén/gửi JPEG lên `_v` (tiết kiệm dữ liệu 4G) và tự bật lại nếu WebRTC ngắt, trong khi điểm số vẫn chạy liên tục qua `_s`.
+- **Điểm số & trạng thái trận đấu qua WebRTC DataChannel P2P:**
+  - Sau khi WebRTC kết nối, điểm số/rep (`state`), `forfeit`, `end`, nhịp giữ luồng `rtc_flowing` (mỗi 3 giây) và đo RTT (`ping`/`pong` mỗi 2 giây) đi thẳng P2P qua một `DataChannel` thương lượng sẵn (`"game"`, `id = 0`, `ordered = true`) — không qua máy chủ trung gian và không chạm giới hạn tốc độ (`HTTP 429`) của `ntfy.sh`. Kênh `ntfy.sh` và WebSocket `/ws/pvp` chỉ còn dùng để bắt tay (signaling), gửi bản sao an toàn cho `forfeit`/`end`, giữ nhịp trạng thái thưa mỗi 10 giây và tự động làm dự phòng khi DataChannel đóng.
 - **Tách riêng tốc độ AI và tốc độ Video:**
   - Trong `PvpCameraComponents.kt`, `ImageAnalysis` chạy 640×480 ở 24–30 FPS (`YUV_420_888`). Mỗi khung hình được sao chép nhanh sang `JavaI420Buffer` (tái sử dụng buffer pool) để đẩy ngay vào WebRTC ở đủ 24–30 FPS, sau đó `ImageProxy` được đóng ngay lập tức.
   - ML Kit Pose Detection chạy bất đồng bộ trên bản sao `NV21` chỉ khi bộ dò đang rảnh (`AtomicBoolean`); nếu AI đang bận xử lý khung trước thì khung mới bỏ qua AI nhưng vẫn đi vào video bình thường. Nhờ vậy video luôn mượt 24–30 FPS mà không bị kéo chậm theo tốc độ suy luận AI.
