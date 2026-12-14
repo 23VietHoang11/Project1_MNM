@@ -22,9 +22,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
+import androidx.camera.core.ExperimentalGetImage
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.vigil.model.AdventureData
 import com.example.vigil.model.Monster
 import kotlinx.coroutines.delay
@@ -488,6 +489,7 @@ private fun Modifier.clickableNoRipple(onClick: () -> Unit): Modifier =
         interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }
     ) { onClick() })
 
+@androidx.annotation.OptIn(ExperimentalGetImage::class)
 @Composable
 private fun CameraPreview(front: Boolean, onPose: (Pose, Int, Int) -> Unit) {
     val ctx = LocalContext.current
@@ -510,7 +512,9 @@ private fun CameraPreview(front: Boolean, onPose: (Pose, Int, Int) -> Unit) {
                 val media = proxy.image
                 if (media == null) { proxy.close(); return@setAnalyzer }
                 val rot = proxy.imageInfo.rotationDegrees
-                val (w, h) = if (rot == 90 || rot == 270) proxy.height to proxy.width else proxy.width to proxy.height
+                val (w, h) = if (rot == 90 || rot == 270) proxy.height to proxy.width
+                else proxy.width to proxy.height
+
                 detector.process(InputImage.fromMediaImage(media, rot))
                     .addOnSuccessListener { latestOnPose(it, w, h) }
                     .addOnCompleteListener { proxy.close() }

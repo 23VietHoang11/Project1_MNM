@@ -37,7 +37,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -61,6 +61,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
+import java.util.Locale
 import java.util.concurrent.Executors
 import kotlin.math.min
 
@@ -705,7 +706,7 @@ private fun PvpMatchmakingWaitingView(
 
     val mm = elapsedSec / 60
     val ss = elapsedSec % 60
-    val timeFormatted = String.format("%02d:%02d", mm, ss)
+    val timeFormatted = String.format(Locale.US, "%02d:%02d", mm, ss)
 
     Column(
         Modifier
@@ -1182,7 +1183,7 @@ private fun PvpMessengerVideoBattleView(
                     Box(Modifier.size(8.dp).clip(CircleShape).background(if (isUrgent) Color.White else C.Green))
                     Spacer(Modifier.width(8.dp))
                     Text(
-                        text = String.format("00:%02d", remainingSec),
+                        text = String.format(Locale.US, "00:%02d", remainingSec),
                         color = Color.White,
                         fontWeight = FontWeight.Black,
                         fontSize = 19.sp
@@ -1959,6 +1960,7 @@ private fun PvpModernResultView(
 // ============================================================================
 // CAMERAX ENGINE AN TOÀN TUYỆT ĐỐI + TRÍCH XUẤT BITMAP TRỰC TIẾP TRÊN LUỒNG NỀN (~8.5 FPS)
 // ============================================================================
+@androidx.annotation.OptIn(androidx.camera.core.ExperimentalGetImage::class)
 @Composable
 private fun PvpSafeCameraPreview(
     preferFrontCamera: Boolean,
