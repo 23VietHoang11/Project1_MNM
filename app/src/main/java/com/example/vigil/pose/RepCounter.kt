@@ -24,8 +24,6 @@ class RepCounter(val exercise: Exercise) {
             onRepCompleted?.invoke(count)
         }
     }
-
-    /** Điểm dùng để tính thưởng: plank = 1 điểm / 2 giây */
     val score: Int get() = calculator.score
 
     fun update(pose: Pose) {

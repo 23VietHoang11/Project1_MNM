@@ -96,7 +96,7 @@ internal fun PvpMatchmakingWaitingView(
 
     val mm = elapsedSec / 60
     val ss = elapsedSec % 60
-    val timeFormatted = String.format("%02d:%02d", mm, ss)
+    val timeFormatted = String.format(java.util.Locale.US, "%02d:%02d", mm, ss)
 
     Column(
         Modifier

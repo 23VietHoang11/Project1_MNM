@@ -371,7 +371,7 @@ internal fun PvpMessengerVideoBattleView(
                     Box(Modifier.size(8.dp).clip(CircleShape).background(if (isUrgent) Color.White else C.Green))
                     Spacer(Modifier.width(8.dp))
                     Text(
-                        text = String.format("00:%02d", remainingSec),
+                        text = String.format(java.util.Locale.US, "00:%02d", remainingSec),
                         color = Color.White,
                         fontWeight = FontWeight.Black,
                         fontSize = 19.sp
