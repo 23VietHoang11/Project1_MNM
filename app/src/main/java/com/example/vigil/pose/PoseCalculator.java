@@ -120,14 +120,21 @@ public class PoseCalculator {
         }
     }
 
-    public static double calculateAngle(PoseLandmark a, PoseLandmark b, PoseLandmark c) {
-        double r = Math.atan2((double) (c.getPosition().y - b.getPosition().y), (double) (c.getPosition().x - b.getPosition().x)) -
-                Math.atan2((double) (a.getPosition().y - b.getPosition().y), (double) (a.getPosition().x - b.getPosition().x));
+    public static double calculateAngle(double ax, double ay, double bx, double by, double cx, double cy) {
+        double r = Math.atan2(cy - by, cx - bx) - Math.atan2(ay - by, ax - bx);
         double d = Math.abs(Math.toDegrees(r));
         if (d > 180.0) {
             d = 360.0 - d;
         }
         return d;
+    }
+
+    public static double calculateAngle(PoseLandmark a, PoseLandmark b, PoseLandmark c) {
+        return calculateAngle(
+                a.getPosition().x, a.getPosition().y,
+                b.getPosition().x, b.getPosition().y,
+                c.getPosition().x, c.getPosition().y
+        );
     }
 
     public static boolean isVisible(PoseLandmark... landmarks) {

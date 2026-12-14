@@ -112,7 +112,7 @@ fun AppRoot(vm: GameViewModel = viewModel()) {
             }
         }
 
-        // Kinh Thư Điểm Danh & Nhiệm Vụ (Scroll Quest Dialog)
+        //  Điểm Danh & Nhiệm Vụ (Scroll Quest Dialog)
         if (vm.showQuestScrollDialog) {
             ScrollQuestDialog(vm) {
                 vm.showQuestScrollDialog = false
