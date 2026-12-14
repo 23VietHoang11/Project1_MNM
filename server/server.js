@@ -3,6 +3,9 @@ const cors = require('cors');
 const mysql = require('mysql2/promise');
 const fs = require('fs');
 const path = require('path');
+const { URL } = require('url');
+const WebSocket = require('ws');
+const { WebSocketServer } = WebSocket;
 require('dotenv').config();
 
 const app = express();
@@ -2181,14 +2184,228 @@ function startPublicTunnel() {
     } catch (e) {}
 }
 
+// =========================================================================
+// 14. PVP WEBSOCKET RELAY THỜI GIAN THỰC (/ws/pvp)
+// =========================================================================
+const pvpWsRooms = new Map(); // Map<roomId, Set<ws>>
+const pvpWss = new WebSocketServer({ noServer: true });
+const PVP_WS_MAX_BACKPRESSURE = 40 * 1024; // 40 KB
+
+function getOrCreatePvpRoomSlot(roomId, deviceId, username) {
+    const clientKey = (deviceId || username || '').toLowerCase();
+    let room = memoryDB.pvp_rooms[roomId];
+    if (!room) {
+        room = {
+            roomId,
+            exercise: 'PUSHUP',
+            durationSec: 30,
+            player1: {
+                clientKey,
+                username: username || 'Player 1',
+                avatar: '🧑‍🎤',
+                level: 1,
+                attackDamage: 50,
+                reps: 0,
+                score: 0,
+                angle: 165,
+                hint: 'Đang vào tư thế',
+                frameBase64: null
+            },
+            player2: {
+                clientKey: '',
+                username: '',
+                avatar: '🧑‍🎤',
+                level: 1,
+                attackDamage: 50,
+                reps: 0,
+                score: 0,
+                angle: 165,
+                hint: 'Đang vào tư thế',
+                frameBase64: null
+            },
+            forfeitedBy: '',
+            createdAt: Date.now()
+        };
+        memoryDB.pvp_rooms[roomId] = room;
+    }
+
+    const isP1 = (room.player1.clientKey || room.player1.username.toLowerCase()) === clientKey ||
+                 (username && room.player1.username.toLowerCase() === username.toLowerCase());
+    if (!isP1 && !room.player2.clientKey) {
+        room.player2.clientKey = clientKey;
+        room.player2.username = username || 'Đối Thủ';
+    }
+    const mySlot = isP1 ? room.player1 : room.player2;
+    if (username) mySlot.username = username;
+    return { room, mySlot };
+}
+
+pvpWss.on('connection', (ws, req, meta) => {
+    const { roomId, deviceId, username } = meta;
+    let roomSockets = pvpWsRooms.get(roomId);
+    if (!roomSockets) {
+        roomSockets = new Set();
+        pvpWsRooms.set(roomId, roomSockets);
+    }
+
+    // Nếu cùng một deviceId kết nối lại sau khi rớt mạng thoáng qua, thay thế socket cũ
+    if (deviceId) {
+        for (const existing of roomSockets) {
+            if (existing.pvpMeta && existing.pvpMeta.deviceId === deviceId) {
+                existing.pvpReplaced = true;
+                roomSockets.delete(existing);
+                try { existing.terminate(); } catch (_) {}
+            }
+        }
+    }
+
+    // Mỗi phòng PvP tối đa 2 socket; client thứ 3 bị từ chối với mã 4001
+    if (roomSockets.size >= 2) {
+        ws.close(4001, 'Room full');
+        return;
+    }
+
+    ws.pvpMeta = { roomId, deviceId, username };
+    ws.isAlive = true;
+    roomSockets.add(ws);
+    getOrCreatePvpRoomSlot(roomId, deviceId, username);
+
+    ws.on('pong', () => {
+        ws.isAlive = true;
+    });
+
+    ws.on('message', (data, isBinary) => {
+        ws.isAlive = true;
+
+        if (!isBinary) {
+            const text = typeof data === 'string' ? data : data.toString('utf8');
+            let msg = null;
+            try {
+                msg = JSON.parse(text);
+            } catch (_) {}
+
+            // Gói ping đo RTT: server trả về pong ngay cho người gửi, không forward sang đối thủ
+            if (msg && msg.t === 'ping') {
+                if (ws.readyState === WebSocket.OPEN) {
+                    ws.send(JSON.stringify({ t: 'pong', ts: msg.ts }));
+                }
+                return;
+            }
+
+            // Lưu trạng thái mới nhất vào memoryDB.pvp_rooms để các endpoint HTTP (/forfeit, /finish) luôn khớp
+            if (msg && msg.t === 'state') {
+                const { mySlot } = getOrCreatePvpRoomSlot(roomId, deviceId, username);
+                if (typeof msg.reps === 'number') mySlot.reps = Math.max(mySlot.reps || 0, msg.reps);
+                if (typeof msg.score === 'number') mySlot.score = Math.max(mySlot.score || 0, msg.score);
+                if (typeof msg.angle === 'number') mySlot.angle = msg.angle;
+                if (typeof msg.hint === 'string' && msg.hint) mySlot.hint = msg.hint;
+            } else if (msg && msg.t === 'forfeit') {
+                const { room, mySlot } = getOrCreatePvpRoomSlot(roomId, deviceId, username);
+                if (!room.forfeitedBy) {
+                    room.forfeitedBy = msg.by || username || mySlot.username || 'Đối Thủ';
+                }
+            }
+
+            // Forward tin nhắn điều khiển/điểm số nguyên vẹn (không bao giờ drop tin nhắn text)
+            const peers = pvpWsRooms.get(roomId);
+            if (peers) {
+                for (const peer of peers) {
+                    if (peer !== ws && peer.readyState === WebSocket.OPEN) {
+                        peer.send(data, { binary: false });
+                    }
+                }
+            }
+            return;
+        }
+
+        // Khung hình JPEG nhị phân: bỏ qua nếu socket đích đang nghẽn > 40 KB
+        const peers = pvpWsRooms.get(roomId);
+        if (peers) {
+            for (const peer of peers) {
+                if (peer !== ws && peer.readyState === WebSocket.OPEN) {
+                    if (peer.bufferedAmount > PVP_WS_MAX_BACKPRESSURE) {
+                        continue;
+                    }
+                    peer.send(data, { binary: true });
+                }
+            }
+        }
+    });
+
+    ws.on('close', () => {
+        if (ws.pvpReplaced) return;
+        const peers = pvpWsRooms.get(roomId);
+        if (peers) {
+            peers.delete(ws);
+            if (peers.size === 0) {
+                pvpWsRooms.delete(roomId);
+            } else {
+                const peerLeftMsg = JSON.stringify({ t: 'peer_left' });
+                for (const peer of peers) {
+                    if (peer.readyState === WebSocket.OPEN) {
+                        peer.send(peerLeftMsg, { binary: false });
+                    }
+                }
+            }
+        }
+    });
+
+    ws.on('error', () => {
+        // Bỏ qua lỗi socket đột ngột để không làm sập tiến trình server
+    });
+});
+
+// Heartbeat mỗi 15 giây: gửi khung ping chuẩn WebSocket và ngắt các socket đã chết
+const pvpWsHeartbeat = setInterval(() => {
+    for (const client of pvpWss.clients) {
+        if (client.isAlive === false) {
+            try { client.terminate(); } catch (_) {}
+            continue;
+        }
+        client.isAlive = false;
+        try { client.ping(); } catch (_) {}
+    }
+}, 15000);
+pvpWss.on('close', () => clearInterval(pvpWsHeartbeat));
+
 // Khởi động server
 initDatabase().then(() => {
-    app.listen(PORT, '0.0.0.0', () => {
+    const server = app.listen(PORT, '0.0.0.0', () => {
         console.log(`====================================================`);
         console.log(`🚀 Vigil Backend API đang chạy tại: http://localhost:${PORT}`);
+        console.log(`⚡ PvP WebSocket Relay: ws://localhost:${PORT}/ws/pvp`);
         console.log(`📱 Từ Android Emulator gọi: http://10.0.2.2:${PORT}`);
         console.log(`🌐 Từ thiết bị thật cùng Wifi: http://192.168.1.152:${PORT}`);
         console.log(`====================================================`);
         startPublicTunnel();
+    });
+
+    // Nâng cấp kết nối HTTP -> WebSocket cho đường dẫn /ws/pvp
+    server.on('upgrade', (req, socket, head) => {
+        let parsedUrl;
+        try {
+            parsedUrl = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+        } catch (_) {
+            socket.destroy();
+            return;
+        }
+
+        if (parsedUrl.pathname !== '/ws/pvp') {
+            socket.destroy();
+            return;
+        }
+
+        const roomId = (parsedUrl.searchParams.get('roomId') || '').trim();
+        const deviceId = (parsedUrl.searchParams.get('deviceId') || '').trim();
+        const username = (parsedUrl.searchParams.get('username') || '').trim();
+        if (!roomId) {
+            socket.write('HTTP/1.1 400 Bad Request\r\n\r\n');
+            socket.destroy();
+            return;
+        }
+
+        pvpWss.handleUpgrade(req, socket, head, (ws) => {
+            pvpWss.emit('connection', ws, req, { roomId, deviceId, username });
+        });
     });
 });

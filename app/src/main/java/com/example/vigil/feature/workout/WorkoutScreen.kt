@@ -1,4 +1,4 @@
-package com.example.vigil.ui
+package com.example.vigil.feature.workout
 
 import android.Manifest
 import android.content.pm.PackageManager
@@ -25,46 +25,48 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
-import com.example.vigil.model.AdventureData
-import com.example.vigil.model.Monster
-import kotlinx.coroutines.delay
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
-import com.example.vigil.data.GameViewModel
+import androidx.lifecycle.viewmodel.compose.viewModel
+import com.example.vigil.feature.guild.GuildViewModel
+import com.example.vigil.model.AdventureData
+import com.example.vigil.model.Monster
 import com.example.vigil.pose.Exercise
 import com.example.vigil.pose.RepCounter
+import com.example.vigil.ui.BigButton
+import com.example.vigil.ui.C
+import com.example.vigil.ui.Chip
+import com.example.vigil.ui.components.POSE_BONES
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.pose.Pose
 import com.google.mlkit.vision.pose.PoseDetection
-import com.google.mlkit.vision.pose.PoseLandmark
 import com.google.mlkit.vision.pose.defaults.PoseDetectorOptions
+import kotlinx.coroutines.delay
 import java.util.concurrent.Executors
 import kotlin.math.min
 
 private class PoseFrame(val pose: Pose, val w: Int, val h: Int)
 
-private val BONES = listOf(
-    PoseLandmark.LEFT_SHOULDER to PoseLandmark.RIGHT_SHOULDER,
-    PoseLandmark.LEFT_SHOULDER to PoseLandmark.LEFT_ELBOW, PoseLandmark.LEFT_ELBOW to PoseLandmark.LEFT_WRIST,
-    PoseLandmark.RIGHT_SHOULDER to PoseLandmark.RIGHT_ELBOW, PoseLandmark.RIGHT_ELBOW to PoseLandmark.RIGHT_WRIST,
-    PoseLandmark.LEFT_SHOULDER to PoseLandmark.LEFT_HIP, PoseLandmark.RIGHT_SHOULDER to PoseLandmark.RIGHT_HIP,
-    PoseLandmark.LEFT_HIP to PoseLandmark.RIGHT_HIP,
-    PoseLandmark.LEFT_HIP to PoseLandmark.LEFT_KNEE, PoseLandmark.LEFT_KNEE to PoseLandmark.LEFT_ANKLE,
-    PoseLandmark.RIGHT_HIP to PoseLandmark.RIGHT_KNEE, PoseLandmark.RIGHT_KNEE to PoseLandmark.RIGHT_ANKLE
-)
-
+/**
+ * Màn hình tập luyện nhận diện tư thế qua CameraX + MLKit Pose Detection để đánh quái và săn Boss.
+ * Tầng: Screen (feature/workout).
+ * Gọi WorkoutViewModel để hoàn thành buổi tập và GuildViewModel khi đánh Boss Thế Giới Bang Hội.
+ */
 @Composable
 fun WorkoutScreen(
     exercise: Exercise,
-    vm: GameViewModel,
     stageId: Int? = null,
     isBoss: Boolean = false,
     isGuildBoss: Boolean = false,
+    vm: WorkoutViewModel = viewModel(),
+    guildVm: GuildViewModel? = null,
     onClose: () -> Unit
 ) {
+    val session = vm.session
     val ctx = LocalContext.current
     var granted by remember {
         mutableStateOf(ContextCompat.checkSelfPermission(ctx, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED)
@@ -84,7 +86,7 @@ fun WorkoutScreen(
     }
 
     // Xác định thông tin Quái vật / Boss / Tập tự do cho trận chiến này
-    val guildBoss = vm.guildBossInfo?.boss
+    val guildBoss = guildVm?.guildBossInfo?.boss
     val isFreeTraining = stageId == null && !isBoss && !isGuildBoss
     val monster: Monster = remember(stageId, isBoss, isGuildBoss, exercise, guildBoss) {
         if (isGuildBoss && guildBoss != null) {
@@ -108,7 +110,7 @@ fun WorkoutScreen(
                 "Ma Thần Hư Không",
                 "TRÙM ĐẠI THỬ THÁCH",
                 "👹",
-                (vm.attackDamage * 25).coerceAtLeast(2000),
+                (session.attackDamage * 25).coerceAtLeast(2000),
                 exercise,
                 true,
                 400,
@@ -130,7 +132,6 @@ fun WorkoutScreen(
             )
         }
     }
-
 
     val counter = remember { RepCounter(exercise) }
     var frame by remember { mutableStateOf<PoseFrame?>(null) }
@@ -165,11 +166,11 @@ fun WorkoutScreen(
 
     LaunchedEffect(counter, tts) {
         counter.onRepCompleted = { count ->
-            val isCrit = kotlin.random.Random.nextFloat() < vm.critRate
-            val baseDmg = vm.attackDamage
+            val isCrit = kotlin.random.Random.nextFloat() < session.critRate
+            val baseDmg = session.attackDamage
             val variance = if (baseDmg > 10) kotlin.random.Random.nextInt(-(baseDmg / 10), (baseDmg / 10) + 1) else 0
             val hitDmg = if (isCrit) {
-                ((baseDmg + variance) * vm.critMultiplier).toInt().coerceAtLeast(1)
+                ((baseDmg + variance) * session.critMultiplier).toInt().coerceAtLeast(1)
             } else {
                 (baseDmg + variance).coerceAtLeast(1)
             }
@@ -214,7 +215,7 @@ fun WorkoutScreen(
                 val x = if (front) f.w - it.position.x else it.position.x
                 Offset(ox + x * s, oy + it.position.y * s)
             }
-            BONES.forEach { (a, b) ->
+            POSE_BONES.forEach { (a, b) ->
                 val pa = pt(a); val pb = pt(b)
                 if (pa != null && pb != null) drawLine(C.Green, pa, pb, strokeWidth = 8f)
             }
@@ -367,12 +368,28 @@ fun WorkoutScreen(
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
             if (exercise == Exercise.PLANK)
-                Text("${counter.holdSeconds}s", color = C.Yellow, fontSize = 60.sp, fontWeight = FontWeight.Black)
+                Text(
+                    "${counter.holdSeconds}s",
+                    color = C.Yellow,
+                    fontSize = 60.sp,
+                    fontWeight = FontWeight.Black,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis
+                )
             else
-                Text("${counter.reps}", color = C.Yellow, fontSize = 68.sp, fontWeight = FontWeight.Black)
+                Text(
+                    "${counter.reps}",
+                    color = C.Yellow,
+                    fontSize = 68.sp,
+                    fontWeight = FontWeight.Black,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis
+                )
 
             Text(counter.hint, color = C.Text, fontSize = 16.sp, fontWeight = FontWeight.Medium)
-            Text("Góc khớp: ${counter.angleNow}° · Sát thương: ${vm.attackDamage} DMG (+${vm.bonusStr} từ trang bị)", color = C.Muted, fontSize = 12.sp)
+            Text("Góc khớp: ${counter.angleNow}° · Sát thương: ${session.attackDamage} DMG (+${session.bonusStr} từ trang bị)", color = C.Muted, fontSize = 12.sp)
 
             Spacer(Modifier.height(14.dp))
 
@@ -380,7 +397,7 @@ fun WorkoutScreen(
                 // CHẾ ĐỘ BOSS THẾ GIỚI BANG HỘI: Mỗi rep đều đóng góp sát thương thực tế
                 if (counter.score > 0) {
                     BigButton("🔥 GÓP SÁT THƯƠNG BANG HỘI (-$totalDamageDealt DMG)", C.Orange, Color.White) {
-                        vm.attackGuildBoss(
+                        guildVm?.attackGuildBoss(
                             score = counter.score,
                             exercise = exercise,
                             damageDealt = totalDamageDealt
@@ -448,8 +465,7 @@ fun WorkoutScreen(
                     )
                     onClose()
                 }
-            }
- else {
+            } else {
                 // Chưa hạ gục quái thì không có thưởng
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     Box(
@@ -479,7 +495,6 @@ fun WorkoutScreen(
         }
     }
 }
-
 
 @Composable
 private fun Modifier.clickableNoRipple(onClick: () -> Unit): Modifier =

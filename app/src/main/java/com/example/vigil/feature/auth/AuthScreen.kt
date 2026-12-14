@@ -1,4 +1,4 @@
-package com.example.vigil.ui
+package com.example.vigil.feature.auth
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -19,11 +19,18 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.example.vigil.data.GameViewModel
+import androidx.lifecycle.viewmodel.compose.viewModel
+import com.example.vigil.ui.BigButton
+import com.example.vigil.ui.C
 
+/**
+ * Màn hình Đăng nhập, Đăng ký tài khoản và hiển thị cảnh báo khóa tài khoản.
+ * Tầng: Screen (feature/auth).
+ * Chỉ làm việc với AuthViewModel để xử lý xác thực và hiển thị lỗi.
+ */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun AuthScreen(vm: GameViewModel) {
+fun AuthScreen(vm: AuthViewModel = viewModel()) {
     var isRegisterTab by remember { mutableStateOf(false) }
     var username by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }

@@ -1,4 +1,4 @@
-package com.example.vigil.data.repository
+package com.example.vigil.feature.admin
 
 import com.example.vigil.data.VigilSqlDb
 import com.example.vigil.model.AdminUserEntry
@@ -13,20 +13,17 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 
 /**
- * Repository phụ trách toàn bộ truy vấn dữ liệu (SQLite CSDL) và kết nối mạng (API Backend)
- * cho chức năng Quản Trị Viên (Admin Panel).
- * Tách biệt hoàn toàn tầng Dữ liệu / Backend ra khỏi Giao diện UI (Jetpack Compose).
+ * Repository quản lý dữ liệu Bảng Quản Trị (Admin Panel): tài khoản, phân quyền, khóa nick, vật phẩm, quái vật, góc AI và gian lận.
+ * Tầng: Repository (feature/admin).
+ * Bảng SQLite: users, items.
+ * API Server: /api/admin/users/..., /api/admin/anti-cheat/ban, /api/admin/monsters/save, /api/admin/exercises/save, /api/admin/items/....
+ * Nguồn dữ liệu chính: SQLite cục bộ (VigilSqlDb). Server (ApiClient) chỉ đồng bộ nền, không chặn giao diện.
  */
 class AdminRepository(private val db: VigilSqlDb) {
 
     private val bgScope = CoroutineScope(Dispatchers.IO)
 
-    /**
-     * Lấy danh sách tài khoản người dùng thực tế được tạo trong cơ sở dữ liệu SQLite.
-     * Quy tắc phân quyền:
-     * - Chỉ duy nhất nick "Hachimi" mặc định là "Admin" ban đầu.
-     * - Tất cả các tài khoản còn lại do người dùng tạo trong CSDL mặc định là "User" (hoặc role được Admin cấp).
-     */
+    /** Lấy danh sách tài khoản người chơi thực tế được tạo trong cơ sở dữ liệu SQLite. */
     fun getUsersFromDb(): List<AdminUserEntry> {
         val list = mutableListOf<AdminUserEntry>()
         val readable = db.readableDatabase
@@ -57,10 +54,7 @@ class AdminRepository(private val db: VigilSqlDb) {
         return list
     }
 
-    /**
-     * Cập nhật vai trò (Role: Admin / User / Moderator) của một người chơi theo ID và Username.
-     * Tự động đồng bộ CSDL SQLite và Backend API.
-     */
+    /** Cập nhật vai trò (Admin / User / Moderator) theo ID trên SQLite và đồng bộ nền lên server. */
     fun updateUserRole(userId: Int, username: String, newRole: String) {
         db.updateUserRole(userId, newRole)
         bgScope.launch {
@@ -70,9 +64,7 @@ class AdminRepository(private val db: VigilSqlDb) {
         }
     }
 
-    /**
-     * Cập nhật vai trò của người chơi theo tên Username (hoặc đăng ký mới vào CSDL nếu chưa có).
-     */
+    /** Cập nhật vai trò người chơi theo tên tài khoản (hoặc tạo mới nếu chưa có trong SQLite). */
     fun updateUserRoleByUsername(username: String, newRole: String): Boolean {
         val trimmed = username.trim()
         if (trimmed.length < 3) return false
@@ -103,9 +95,7 @@ class AdminRepository(private val db: VigilSqlDb) {
         return false
     }
 
-    /**
-     * Khóa hoặc mở khóa tài khoản người chơi.
-     */
+    /** Khóa hoặc mở khóa tài khoản người chơi trên SQLite và đồng bộ nền lên server. */
     fun setUserLock(userId: Int, username: String, lock: Boolean, reason: String?) {
         db.updateUserStatus(userId, if (lock) 0 else 1, reason)
         bgScope.launch {
@@ -119,18 +109,14 @@ class AdminRepository(private val db: VigilSqlDb) {
         }
     }
 
-    /**
-     * Lấy danh sách quái vật & Boss của tất cả các chương.
-     */
+    /** Lấy danh sách quái vật và Boss của tất cả các chương phiêu lưu. */
     fun getMonsters(): List<Monster> {
         return AdventureData.CHAPTERS.flatMap { it.monsters }.map { m ->
             Monster(m.stageId, m.name, m.title, m.avatar, m.maxHp, m.exercise, m.isBoss, m.expReward, m.goldReward, m.lore, m.dropRarity, m.colorHex)
         }
     }
 
-    /**
-     * Lưu thông số quái vật và đồng bộ tới Backend.
-     */
+    /** Lưu thông số quái vật mới và đồng bộ nền lên máy chủ. */
     fun saveMonster(monster: Monster) {
         bgScope.launch {
             try {
@@ -148,9 +134,7 @@ class AdminRepository(private val db: VigilSqlDb) {
         }
     }
 
-    /**
-     * Lấy danh sách cấu hình góc chuẩn bài tập AI MediaPipe.
-     */
+    /** Lấy danh sách cấu hình ngưỡng góc khớp bài tập AI MediaPipe. */
     fun getExerciseConfigs(): List<ExerciseConfigItem> {
         return listOf(
             ExerciseConfigItem("PUSHUP", "Hít đất (Push-up)", 165f, 90f, 1.2f, 0.8f),
@@ -162,9 +146,7 @@ class AdminRepository(private val db: VigilSqlDb) {
         )
     }
 
-    /**
-     * Lưu cấu hình góc AI và đồng bộ tới Backend.
-     */
+    /** Lưu cấu hình ngưỡng góc AI và đồng bộ nền lên máy chủ. */
     fun saveExerciseConfig(ex: ExerciseConfigItem) {
         bgScope.launch {
             try {
@@ -173,9 +155,7 @@ class AdminRepository(private val db: VigilSqlDb) {
         }
     }
 
-    /**
-     * Lấy danh sách cảnh báo gian lận thời gian thực.
-     */
+    /** Lấy danh sách cảnh báo gian lận thời gian thực cho bảng kiểm duyệt. */
     fun getCheatAlerts(): List<CheatAlertItem> {
         return listOf(
             CheatAlertItem(101, "SpeedyHacker99", "PUSHUP", 150, 12, "Tốc độ 80ms/rep (Bất thường < 200ms)"),
@@ -183,9 +163,7 @@ class AdminRepository(private val db: VigilSqlDb) {
         )
     }
 
-    /**
-     * Xử lý cảnh báo gian lận: Khóa tài khoản và thông báo Backend.
-     */
+    /** Xử lý cảnh báo gian lận bằng cách gửi lệnh khóa tài khoản lên máy chủ ở luồng nền. */
     fun resolveCheatAlert(username: String, reason: String) {
         bgScope.launch {
             try {
@@ -194,14 +172,12 @@ class AdminRepository(private val db: VigilSqlDb) {
         }
     }
 
-    // =========================================================================
-    // QUẢN LÝ VẬT PHẨM BÁN TRONG CỬA HÀNG (SHOP ITEMS CRUD)
-    // =========================================================================
-
+    /** Lấy toàn bộ vật phẩm đang bán trong Cửa Hàng từ SQLite. */
     fun getShopItems(): List<Item> {
         return db.allItems
     }
 
+    /** Lưu hoặc thêm mới vật phẩm Cửa Hàng trên SQLite và đồng bộ nền lên máy chủ. */
     fun saveShopItem(item: Item): Boolean {
         val ok = db.saveShopItem(item)
         if (ok) {
@@ -214,6 +190,7 @@ class AdminRepository(private val db: VigilSqlDb) {
         return ok
     }
 
+    /** Xóa một vật phẩm khỏi Cửa Hàng trên SQLite và đồng bộ nền lên máy chủ. */
     fun deleteShopItem(itemId: String): Boolean {
         val ok = db.deleteShopItem(itemId)
         if (ok) {
@@ -226,6 +203,7 @@ class AdminRepository(private val db: VigilSqlDb) {
         return ok
     }
 
+    /** Khôi phục danh sách vật phẩm mặc định của Cửa Hàng trong SQLite. */
     fun resetDefaultShopItems() {
         db.resetDefaultShopItems()
     }

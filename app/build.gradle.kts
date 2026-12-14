@@ -55,6 +55,9 @@ dependencies {
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("com.google.code.gson:gson:2.10.1")
 
+    // WebRTC cho Video Call PvP 1v1 chất lượng cao (24-30 FPS, mã hóa phần cứng)
+    implementation("io.getstream:stream-webrtc-android:1.3.10")
+
     implementation(platform(libs.androidx.compose.bom))
     implementation(libs.androidx.activity.compose)
     implementation(libs.androidx.compose.material3)

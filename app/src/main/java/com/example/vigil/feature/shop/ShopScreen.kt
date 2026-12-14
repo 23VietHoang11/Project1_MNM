@@ -1,4 +1,4 @@
-package com.example.vigil.ui
+package com.example.vigil.feature.shop
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -15,20 +15,35 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.example.vigil.data.GameViewModel
+import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.vigil.model.Item
 import com.example.vigil.model.ItemSlot
-import com.example.vigil.model.Rarity
+import com.example.vigil.ui.BigButton
+import com.example.vigil.ui.C
+import com.example.vigil.ui.Chip
+import com.example.vigil.ui.StatBadge
+import com.example.vigil.ui.color
 
+/**
+ * Màn hình Cửa Hàng hiển thị danh sách vật phẩm theo phân loại và hộp thoại xác nhận mua.
+ * Tầng: Screen (feature/shop).
+ * Nhận dữ liệu và gửi sự kiện mua vật phẩm qua ShopViewModel.
+ */
 @Composable
-fun ShopScreen(vm: GameViewModel) {
+fun ShopScreen(vm: ShopViewModel = viewModel()) {
+    val session = vm.session
     var selectedSlot by remember { mutableStateOf<ItemSlot?>(null) }
     var selectedItemForBuy by remember { mutableStateOf<Item?>(null) }
 
-    val ownedItemIds = remember(vm.inventory) {
-        vm.inventory.map { it.item.id }.toSet()
+    LaunchedEffect(Unit) {
+        vm.load()
+    }
+
+    val ownedItemIds = remember(session.inventory) {
+        session.inventory.map { it.item.id }.toSet()
     }
 
     val filteredItems = remember(selectedSlot, vm.shopItems) {
@@ -51,16 +66,15 @@ fun ShopScreen(vm: GameViewModel) {
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Column {
+            Column(Modifier.weight(1f).padding(end = 8.dp)) {
                 Text("TIỆM RÈN & MA PHÁP", color = C.Muted, fontSize = 12.sp, letterSpacing = 2.sp, fontWeight = FontWeight.Bold)
                 Text("Cửa Hàng", color = C.Text, fontSize = 32.sp, fontWeight = FontWeight.Black)
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Chip("🪙 ${vm.gold}", C.Yellow)
-                Chip("◆ ${vm.gems}", C.Blue)
+                Chip("🪙 ${session.gold}", C.Yellow)
+                Chip("◆ ${session.gems}", C.Blue)
             }
         }
-
 
         Spacer(Modifier.height(14.dp))
 
@@ -95,8 +109,8 @@ fun ShopScreen(vm: GameViewModel) {
         val item = selectedItemForBuy!!
         BuyConfirmDialog(
             item = item,
-            userGold = vm.gold,
-            userGems = vm.gems,
+            userGold = session.gold,
+            userGems = session.gems,
             onDismiss = { selectedItemForBuy = null },
             onConfirm = {
                 vm.buyItem(item)
@@ -150,7 +164,15 @@ private fun ShopItemCard(item: Item, isOwned: Boolean, onBuyClick: () -> Unit) {
             Spacer(Modifier.width(12.dp))
             Column(Modifier.weight(1f)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(item.name, color = C.Text, fontWeight = FontWeight.Bold, fontSize = 17.sp)
+                    Text(
+                        item.name,
+                        color = C.Text,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 17.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
+                    )
                     Spacer(Modifier.width(6.dp))
                     Text(
                         item.rarity.label,
