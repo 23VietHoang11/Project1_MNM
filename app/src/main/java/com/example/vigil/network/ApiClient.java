@@ -55,7 +55,19 @@ public class ApiClient {
     private static volatile long lastTunnelLookupMs = 0L;
     private static String currentSeekToken = UUID.randomUUID().toString().replace("-", "").substring(0, 8);
     private static final Set<String> consumedSeekTokens = Collections.synchronizedSet(new HashSet<>());
+    private static final Set<String> seenCloudRoomMsgIds = Collections.synchronizedSet(new HashSet<>());
     private static long lastCloudSeekPostMs = 0L;
+    private static long lastCloudRoomPostMs = 0L;
+    private static int cloudVideoTopicIdx = 0;
+    private static int lastPublishedReps = -1;
+    private static int lastPublishedScore = -1;
+    private static String activeSyncRoomId = "";
+    private static int cachedOppReps = 0;
+    private static int cachedOppScore = 0;
+    private static int cachedOppAngle = 165;
+    private static String cachedOppHint = "Đang giữ nhịp tập";
+    private static String cachedOppFrame = null;
+    private static String cachedForfeitedBy = "";
 
     private static OkHttpClient buildTrustAllClient(int connectMs, int readMs) {
         try {
@@ -845,6 +857,14 @@ public class ApiClient {
         if (resetQueue) {
             currentSeekToken = UUID.randomUUID().toString().replace("-", "").substring(0, 8);
             lastCloudSeekPostMs = 0L;
+            activeSyncRoomId = "";
+            seenCloudRoomMsgIds.clear();
+            cachedOppReps = 0;
+            cachedOppScore = 0;
+            cachedOppAngle = 165;
+            cachedOppHint = "Đang giữ nhịp tập";
+            cachedOppFrame = null;
+            cachedForfeitedBy = "";
         }
 
         // 1. Thử ghép trận qua Server Vigil (Emulator 10.0.2.2, LAN Wi-Fi 192.168.1.152 và Public HTTPS Tunnel)
@@ -1161,6 +1181,251 @@ public class ApiClient {
                         .build();
                 try (Response ignored = client.newCall(scoreReq).execute()) {}
             } catch (Exception ignored) {}
+        }
+    }
+
+    private static PvpRoomSyncState tryLocalSyncPvpRoom(
+            String roomId,
+            String username,
+            int reps,
+            int score,
+            int angle,
+            String hint,
+            String frameBase64
+    ) {
+        try {
+            OkHttpClient http = baseUrl.startsWith("https://") ? client : fastLocalClient;
+            JsonObject body = new JsonObject();
+            body.addProperty("roomId", roomId);
+            body.addProperty("deviceId", DEVICE_ID);
+            body.addProperty("username", username);
+            body.addProperty("reps", reps);
+            body.addProperty("score", score);
+            body.addProperty("angle", angle);
+            body.addProperty("hint", hint);
+            if (frameBase64 != null) body.addProperty("frameBase64", frameBase64);
+            RequestBody reqBody = RequestBody.create(jsonMediaType, body.toString());
+
+            Request req = new Request.Builder().url(baseUrl + "/api/pvp/room/sync").post(reqBody).build();
+            try (Response res = http.newCall(req).execute()) {
+                if (!res.isSuccessful() || res.body() == null) {
+                    return new PvpRoomSyncState(false, "", "", "🧑‍🎤", 1, 50, 0, 0, 165, "", null, "", 0, false);
+                }
+                JsonObject obj = gson.fromJson(res.body().string(), JsonObject.class);
+                return parsePvpRoomSync(obj);
+            }
+        } catch (Exception e) {
+            return new PvpRoomSyncState(false, "", "", "🧑‍🎤", 1, 50, 0, 0, 165, "", null, "", 0, false);
+        }
+    }
+
+    public static PvpRoomSyncState syncPvpRoom(
+            String roomId,
+            String username,
+            int reps,
+            int score,
+            int angle,
+            String hint,
+            String frameBase64
+    ) {
+        if (roomId != null && !roomId.equals(activeSyncRoomId)) {
+            activeSyncRoomId = roomId;
+            seenCloudRoomMsgIds.clear();
+            lastCloudRoomPostMs = 0L;
+            cloudVideoTopicIdx = 0;
+            lastPublishedReps = -1;
+            lastPublishedScore = -1;
+            cachedOppReps = 0;
+            cachedOppScore = 0;
+            cachedOppAngle = 165;
+            cachedOppHint = "Đang giữ nhịp tập";
+            cachedOppFrame = null;
+            cachedForfeitedBy = "";
+        }
+
+        // 1. Luôn thử đồng bộ qua Server tốc độ cao trước (hỗ trợ cả room_ lẫn vigil_room_)
+        PvpRoomSyncState localSync = tryLocalSyncPvpRoom(roomId, username, reps, score, angle, hint, frameBase64);
+        boolean hasLocalHdFrame = false;
+        if (localSync.getMatched()) {
+            if (localSync.getOpponentReps() > cachedOppReps) cachedOppReps = localSync.getOpponentReps();
+            if (localSync.getOpponentScore() > cachedOppScore) cachedOppScore = localSync.getOpponentScore();
+            if (!localSync.getForfeitedBy().isEmpty()) cachedForfeitedBy = localSync.getForfeitedBy();
+            if (localSync.getOpponentFrameBase64() != null && !localSync.getOpponentFrameBase64().isEmpty()) {
+                cachedOppFrame = localSync.getOpponentFrameBase64();
+                cachedOppAngle = localSync.getOpponentAngle();
+                cachedOppHint = localSync.getOpponentHint();
+                hasLocalHdFrame = true;
+            }
+            if (roomId != null && !roomId.startsWith("vigil_room_")) {
+                return localSync;
+            }
+        }
+
+        // 2. Đồng bộ đa luồng qua Cloud (Tách riêng kênh Điểm Số + 6 kênh Video xoay vòng để không bao giờ bị nghẽn băng thông)
+        return syncCloudPvpRoom(roomId, username, reps, score, angle, hint, frameBase64, hasLocalHdFrame);
+    }
+
+    private static PvpRoomSyncState syncCloudPvpRoom(
+            String roomId,
+            String username,
+            int reps,
+            int score,
+            int angle,
+            String hint,
+            String frameBase64,
+            boolean hasLocalHdFrame
+    ) {
+
+        long nowMs = System.currentTimeMillis();
+        boolean scoreChanged = (reps > lastPublishedReps) || (score > lastPublishedScore);
+
+        // A. Kênh Điểm Số chuyên biệt (_s): Chỉ gửi khi tăng Rep/Điểm, cam kết 100% không bao giờ bị giới hạn tốc độ
+        if (scoreChanged) {
+            try {
+                JsonObject scorePayload = new JsonObject();
+                scorePayload.addProperty("d", DEVICE_ID);
+                scorePayload.addProperty("u", username);
+                scorePayload.addProperty("r", reps);
+                scorePayload.addProperty("s", score);
+                scorePayload.addProperty("a", angle);
+                scorePayload.addProperty("h", hint != null ? hint : "");
+                Request scoreReq = new Request.Builder()
+                        .url("https://ntfy.sh/" + roomId + "_s")
+                        .post(RequestBody.create(jsonMediaType, scorePayload.toString()))
+                        .build();
+                try (Response scoreRes = client.newCall(scoreReq).execute()) {
+                    if (scoreRes.isSuccessful()) {
+                        lastPublishedReps = reps;
+                        lastPublishedScore = score;
+                    }
+                }
+            } catch (Exception ignored) {}
+        }
+
+        // B. 6 Kênh Video xoay vòng (_v0 .. _v5): Chia tải đều giúp truyền khung hình 220x300 sắc nét mượt mà
+        if (frameBase64 != null && !frameBase64.isEmpty() && (nowMs - lastCloudRoomPostMs) >= 650L) {
+            try {
+                String compactFrame = frameBase64.length() <= 3650
+                        ? frameBase64
+                        : shrinkFrameForCloudRelay(frameBase64);
+                if (compactFrame != null && compactFrame.length() <= 3750) {
+                    cloudVideoTopicIdx = (cloudVideoTopicIdx + 1) % 6;
+                    JsonObject vidPayload = new JsonObject();
+                    vidPayload.addProperty("d", DEVICE_ID);
+                    vidPayload.addProperty("u", username);
+                    vidPayload.addProperty("r", reps);
+                    vidPayload.addProperty("s", score);
+                    vidPayload.addProperty("a", angle);
+                    vidPayload.addProperty("h", hint != null ? hint : "");
+                    vidPayload.addProperty("f", compactFrame);
+
+                    Request vidReq = new Request.Builder()
+                            .url("https://ntfy.sh/" + roomId + "_v" + cloudVideoTopicIdx)
+                            .post(RequestBody.create(jsonMediaType, vidPayload.toString()))
+                            .build();
+                    try (Response vidRes = client.newCall(vidReq).execute()) {
+                        if (vidRes.isSuccessful()) {
+                            lastCloudRoomPostMs = nowMs;
+                        }
+                    }
+                }
+            } catch (Exception ignored) {}
+        }
+
+        // C. Đọc gộp cả kênh Điểm Số + 6 kênh Video chỉ bằng 1 HTTP GET duy nhất
+        String multiTopics = roomId + "_s,"
+                + roomId + "_v0,"
+                + roomId + "_v1,"
+                + roomId + "_v2,"
+                + roomId + "_v3,"
+                + roomId + "_v4,"
+                + roomId + "_v5";
+        try {
+            Request pollReq = new Request.Builder()
+                    .url("https://ntfy.sh/" + multiTopics + "/json?poll=1&since=15s")
+                    .get()
+                    .build();
+            try (Response pollRes = client.newCall(pollReq).execute()) {
+                if (pollRes.isSuccessful() && pollRes.body() != null) {
+                    String[] lines = pollRes.body().string().split("\n");
+                    for (String line : lines) {
+                        String trimmed = line.trim();
+                        if (trimmed.isEmpty()) continue;
+                        try {
+                            JsonObject env = gson.fromJson(trimmed, JsonObject.class);
+                            if (env == null || !env.has("event") || !"message".equals(env.get("event").getAsString())) {
+                                continue;
+                            }
+                            String msgId = env.has("id") && !env.get("id").isJsonNull()
+                                    ? env.get("id").getAsString() : "";
+                            if (!msgId.isEmpty() && seenCloudRoomMsgIds.contains(msgId)) {
+                                continue;
+                            }
+                            if (!env.has("message") || env.get("message").isJsonNull()) continue;
+                            JsonObject msg = gson.fromJson(env.get("message").getAsString(), JsonObject.class);
+                            if (msg == null || !msg.has("d")) continue;
+                            String senderDev = msg.get("d").getAsString();
+                            if (senderDev.equals(DEVICE_ID)) {
+                                if (!msgId.isEmpty()) seenCloudRoomMsgIds.add(msgId);
+                                continue;
+                            }
+
+                            if (!msgId.isEmpty()) seenCloudRoomMsgIds.add(msgId);
+                            if (msg.has("r")) cachedOppReps = Math.max(cachedOppReps, msg.get("r").getAsInt());
+                            if (msg.has("s")) cachedOppScore = Math.max(cachedOppScore, msg.get("s").getAsInt());
+                            if (msg.has("a")) cachedOppAngle = msg.get("a").getAsInt();
+                            if (msg.has("h") && !msg.get("h").isJsonNull()) cachedOppHint = msg.get("h").getAsString();
+                            if (msg.has("q") && !msg.get("q").isJsonNull()) {
+                                String q = msg.get("q").getAsString();
+                                if (!q.isEmpty()) cachedForfeitedBy = q;
+                            }
+                            if (!hasLocalHdFrame && msg.has("f") && !msg.get("f").isJsonNull()) {
+                                String f = msg.get("f").getAsString();
+                                if (!f.isEmpty()) cachedOppFrame = f;
+                            }
+                        } catch (Exception ignored) {}
+                    }
+                }
+            }
+        } catch (Exception ignored) {}
+
+        return new PvpRoomSyncState(
+                true,
+                roomId,
+                "Đối Thủ",
+                "🧑‍🎤",
+                1,
+                50,
+                cachedOppReps,
+                cachedOppScore,
+                cachedOppAngle,
+                cachedOppHint,
+                cachedOppFrame,
+                "",
+                0,
+                true,
+                cachedForfeitedBy,
+                ""
+        );
+    }
+
+    private static String shrinkFrameForCloudRelay(String frameBase64) {
+        try {
+            byte[] raw = android.util.Base64.decode(frameBase64, android.util.Base64.DEFAULT);
+            android.graphics.Bitmap bmp = android.graphics.BitmapFactory.decodeByteArray(raw, 0, raw.length);
+            if (bmp == null) return null;
+            android.graphics.Bitmap small = android.graphics.Bitmap.createScaledBitmap(bmp, 220, 300, true);
+            java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+            small.compress(android.graphics.Bitmap.CompressFormat.JPEG, 46, out);
+            if (out.size() > 2720) {
+                out.reset();
+                small.compress(android.graphics.Bitmap.CompressFormat.JPEG, 34, out);
+            }
+            if (small != bmp) small.recycle();
+            bmp.recycle();
+            return android.util.Base64.encodeToString(out.toByteArray(), android.util.Base64.NO_WRAP);
+        } catch (Throwable ignored) {
+            return null;
         }
     }
 

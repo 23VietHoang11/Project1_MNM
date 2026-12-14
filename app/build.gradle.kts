@@ -1,26 +1,6 @@
-import java.util.Properties
-
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.compose)
-}
-
-val localProperties = Properties().apply {
-    val file = rootProject.file("local.properties")
-    if (file.isFile) {
-        file.inputStream().use { load(it) }
-    }
-}
-
-fun localProp(key: String): String = localProperties.getProperty(key, "").trim()
-
-fun buildConfigString(value: String): String {
-    val escaped = value
-        .replace("\\", "\\\\")
-        .replace("\"", "\\\"")
-        .replace("\r", "")
-        .replace("\n", "")
-    return "\"$escaped\""
 }
 
 android {
@@ -37,10 +17,6 @@ android {
         versionName = "1.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-
-        buildConfigField("String", "TURN_URLS", buildConfigString(localProp("vigil.turn.urls")))
-        buildConfigField("String", "TURN_USER", buildConfigString(localProp("vigil.turn.user")))
-        buildConfigField("String", "TURN_PASS", buildConfigString(localProp("vigil.turn.pass")))
     }
 
     buildTypes {
@@ -54,7 +30,6 @@ android {
     }
     buildFeatures {
         compose = true
-        buildConfig = true
     }
 }
 
@@ -76,9 +51,6 @@ dependencies {
     // Networking & JSON cho MySQL REST API
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("com.google.code.gson:gson:2.10.1")
-
-    // WebRTC cho Video Call PvP 1v1 chất lượng cao (24-30 FPS, mã hóa phần cứng)
-    implementation("io.getstream:stream-webrtc-android:1.3.10")
 
     implementation(platform(libs.androidx.compose.bom))
     implementation(libs.androidx.activity.compose)

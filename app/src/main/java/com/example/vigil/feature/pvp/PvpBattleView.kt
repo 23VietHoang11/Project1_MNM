@@ -3,7 +3,6 @@ package com.example.vigil.feature.pvp
 import android.Manifest
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -19,29 +18,23 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.ImageBitmap
-import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
-import com.example.vigil.model.PvpVideoStatus
 import com.example.vigil.pose.Exercise
 import com.example.vigil.pose.RepCounter
 import com.example.vigil.ui.C
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import java.util.Locale
 
 /**
  * Màn hình thi đấu Video Call 1v1 kiểu Messenger (khung hình đối phương + PiP bản thân + thanh tỉ số).
  * Tầng: Screen / UI Component (feature/pvp).
- * Thu thập trạng thái thời gian thực từ PvpViewModel.liveState (WebSocket/Cloud Relay), không gọi trực tiếp mạng.
+ * Gọi PvpViewModel để đồng bộ điểm và ảnh JPEG qua HTTP ~85 ms với server, hoặc qua ntfy.sh khi không có server; không gọi trực tiếp ApiClient.
  */
 @Composable
 internal fun PvpMessengerVideoBattleView(
@@ -80,11 +73,6 @@ internal fun PvpMessengerVideoBattleView(
         }
     }
 
-    val liveState by vm.liveState.collectAsState()
-    val videoState by vm.videoState.collectAsState()
-    val isWebRtcFlowing = videoState.mediaFlowing
-    val jpegFallbackEnabled = !videoState.canStopJpegFallback
-
     var remainingSec by remember(durationSec) { mutableIntStateOf(durationSec) }
     var useFrontCamera by remember { mutableStateOf(true) }
     var actuallyMirrored by remember { mutableStateOf(true) }
@@ -95,10 +83,10 @@ internal fun PvpMessengerVideoBattleView(
     val counter = remember(exercise) { RepCounter(exercise) }
     var myPoseFrame by remember { mutableStateOf<PvpPoseFrame?>(null) }
     var mySelfBitmap by remember { mutableStateOf<Bitmap?>(null) }
-    var oppImageBitmap by remember(roomId) { mutableStateOf<ImageBitmap?>(null) }
+    var myLatestFrameBase64 by remember { mutableStateOf<String?>(null) }
+    var myFrameSeq by remember { mutableIntStateOf(0) }
+    var p2FrameBase64 by remember(roomId) { mutableStateOf<String?>(null) }
     var scorePopup by remember { mutableStateOf<String?>(null) }
-    var jpegInboundFps by remember(roomId) { mutableIntStateOf(0) }
-    var jpegFramesInWindow by remember(roomId) { mutableIntStateOf(0) }
 
     // Luôn lấy giá trị Điểm & Rep mới nhất trong các vòng lặp Coroutine
     val latestP1Reps by rememberUpdatedState(p1Reps)
@@ -107,32 +95,6 @@ internal fun PvpMessengerVideoBattleView(
     val latestOnRemoteSync by rememberUpdatedState(onRemoteOpponentSync)
     val latestOnFinishCall by rememberUpdatedState(onFinishCall)
     val latestOnForfeitMatch by rememberUpdatedState(onForfeitMatch)
-
-    // Mở kết nối thời gian thực (WebSocket + WebRTC) khi vào trận và đóng sạch khi rời màn hình
-    DisposableEffect(roomId) {
-        if (roomId.isNotBlank()) {
-            vm.connectPvpRoom(roomId, p2Name)
-        }
-        onDispose {
-            vm.closePvpRoom()
-        }
-    }
-
-    // Xóa lớp phủ Bitmap cũ khi tắt dự phòng JPEG để PreviewView hiển thị mượt 30 FPS
-    LaunchedEffect(jpegFallbackEnabled) {
-        if (!jpegFallbackEnabled) {
-            mySelfBitmap = null
-        }
-    }
-
-    // Đo FPS nhận được khi đang ở chế độ dự phòng JPEG
-    LaunchedEffect(roomId) {
-        while (true) {
-            delay(1000L)
-            jpegInboundFps = jpegFramesInWindow
-            jpegFramesInWindow = 0
-        }
-    }
 
     fun triggerSelfForfeit() {
         matchEnded = true
@@ -170,97 +132,45 @@ internal fun PvpMessengerVideoBattleView(
         }
     }
 
-    // Gửi trạng thái rep/điểm ngay lập tức mỗi khi thay đổi (thay thế hoàn toàn vòng lặp polling 85ms)
-    LaunchedEffect(roomId) {
-        if (roomId.isBlank()) return@LaunchedEffect
-        snapshotFlow { Triple(latestP1Reps, latestP1Score, counter.hint) }
-            .distinctUntilChanged()
-            .collect { (r, s, h) ->
-                if (!matchEnded) {
-                    vm.sendPvpState(r, s, counter.angleNow, h)
-                }
-            }
-    }
-
-    // Đồng bộ điểm, số rep, góc khớp và gợi ý của đối thủ lên trạng thái cha
-    LaunchedEffect(liveState.oppReps, liveState.oppScore, liveState.oppAngle, liveState.oppHint) {
-        latestOnRemoteSync(
-            liveState.oppReps,
-            liveState.oppScore,
-            liveState.oppAngle,
-            liveState.oppHint
-        )
-    }
-
-    // Phát hiện đối thủ bấm hủy/rời trận ngay lập tức
-    LaunchedEffect(liveState.forfeitedBy) {
-        if (liveState.forfeitedBy.isNotBlank() && !matchEnded) {
-            matchEnded = true
-            latestOnForfeitMatch(liveState.forfeitedBy)
-        }
-    }
-
-    // Nếu đối thủ mất kết nối liên tục > 5 giây (và chưa kết thúc trận bình thường) thì coi như rời/hủy trận
-    LaunchedEffect(liveState.peerLeft, liveState.peerFinished) {
-        if (liveState.peerLeft && !liveState.peerFinished && !matchEnded && roomId.isNotBlank()) {
-            delay(5000L)
-            val latest = vm.liveState.value
-            if (latest.peerLeft && !latest.peerFinished && !matchEnded) {
-                matchEnded = true
-                latestOnForfeitMatch(p2Name)
-            }
-        }
-    }
-
-    // Giải mã khung hình JPEG nhị phân của đối thủ trên Dispatchers.Default theo oppFrameSeq (chỉ khi WebRTC chưa có khung hình chảy)
-    LaunchedEffect(liveState.oppFrameSeq) {
-        if (liveState.oppFrameSeq > 0) {
-            jpegFramesInWindow += 1
-        }
-        if (isWebRtcFlowing) return@LaunchedEffect
-        val bytes = liveState.oppFrame ?: return@LaunchedEffect
-        if (bytes.isEmpty()) return@LaunchedEffect
-        val decoded = withContext(Dispatchers.Default) {
-            runCatching {
-                BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
-            }.getOrNull()
-        }
-        if (decoded != null) {
-            oppImageBitmap = decoded
-        }
-    }
-
-    // Đồng hồ đếm ngược thời gian trận đấu (KHÔNG đưa matchEnded vào key để tránh hủy Coroutine khi về 00:00)
+    // Đồng hồ đếm ngược thời gian trận đấu (Tuyệt đối KHÔNG đưa matchEnded vào key của LaunchedEffect để tránh tự hủy Coroutine khi về 00:00!)
     LaunchedEffect(remainingSec) {
         if (remainingSec <= 0) {
             if (!matchEnded) {
                 matchEnded = true
+                var forfeitedByRemote = ""
                 if (roomId.isNotBlank()) {
-                    vm.sendPvpState(latestP1Reps, latestP1Score, counter.angleNow, counter.hint)
-                    val beforeReps = vm.liveState.value.oppReps
-                    val beforeScore = vm.liveState.value.oppScore
                     runCatching {
                         withTimeoutOrNull(750L) {
-                            vm.liveState.first { s ->
-                                s.forfeitedBy.isNotBlank() ||
-                                    s.oppReps > beforeReps ||
-                                    s.oppScore > beforeScore
+                            val finalSync = vm.syncPvpRoom(
+                                roomId = roomId,
+                                reps = latestP1Reps,
+                                score = latestP1Score,
+                                angle = counter.angleNow,
+                                hint = counter.hint,
+                                frameBase64 = null
+                            )
+                            if (finalSync.matched) {
+                                latestOnRemoteSync(
+                                    finalSync.opponentReps,
+                                    finalSync.opponentScore,
+                                    finalSync.opponentAngle,
+                                    finalSync.opponentHint
+                                )
+                                if (!finalSync.opponentFrameBase64.isNullOrBlank()) {
+                                    p2FrameBase64 = finalSync.opponentFrameBase64
+                                }
+                                if (finalSync.forfeitedBy.isNotBlank()) {
+                                    forfeitedByRemote = finalSync.forfeitedBy
+                                }
                             }
                         }
                     }
-                    val finalLive = vm.liveState.value
-                    latestOnRemoteSync(
-                        finalLive.oppReps,
-                        finalLive.oppScore,
-                        finalLive.oppAngle,
-                        finalLive.oppHint
-                    )
-                    if (finalLive.forfeitedBy.isNotBlank()) {
-                        latestOnForfeitMatch(finalLive.forfeitedBy)
-                        return@LaunchedEffect
-                    }
                 }
-                latestOnFinishCall()
+                if (forfeitedByRemote.isNotBlank()) {
+                    latestOnForfeitMatch(forfeitedByRemote)
+                } else {
+                    latestOnFinishCall()
+                }
             }
             return@LaunchedEffect
         }
@@ -270,12 +180,48 @@ internal fun PvpMessengerVideoBattleView(
         }
     }
 
-    val shownP2Reps = maxOf(p2Reps, liveState.oppReps)
-    val shownP2Score = maxOf(p2Score, liveState.oppScore)
-    val shownP2Angle = liveState.oppAngle
-    val shownP2Hint = liveState.oppHint.ifBlank { p2Hint }
+    // Đồng bộ khung hình Video Call tốc độ cao (~9-10 FPS) + Điểm số + Kiểm tra Hủy trận tức thì
+    LaunchedEffect(roomId) {
+        if (roomId.isBlank()) return@LaunchedEffect
+        var lastUploadedSeq = -1
+        while (!matchEnded && remainingSec > 0) {
+            val currentSeq = myFrameSeq
+            val frameToUpload = if (currentSeq != lastUploadedSeq) {
+                lastUploadedSeq = currentSeq
+                myLatestFrameBase64
+            } else {
+                null
+            }
 
-    val totalScore = p1Score + shownP2Score
+            val syncState = vm.syncPvpRoom(
+                roomId = roomId,
+                reps = latestP1Reps,
+                score = latestP1Score,
+                angle = counter.angleNow,
+                hint = counter.hint,
+                frameBase64 = frameToUpload
+            )
+            if (syncState.matched) {
+                latestOnRemoteSync(
+                    syncState.opponentReps,
+                    syncState.opponentScore,
+                    syncState.opponentAngle,
+                    syncState.opponentHint
+                )
+                if (!syncState.opponentFrameBase64.isNullOrBlank()) {
+                    p2FrameBase64 = syncState.opponentFrameBase64
+                }
+                if (syncState.forfeitedBy.isNotBlank() && !matchEnded) {
+                    matchEnded = true
+                    latestOnForfeitMatch(syncState.forfeitedBy)
+                    break
+                }
+            }
+            delay(85L)
+        }
+    }
+
+    val totalScore = p1Score + p2Score
     val p1Ratio = if (totalScore == 0) 0.5f else (p1Score.toFloat() / totalScore.toFloat()).coerceIn(0.12f, 0.88f)
 
     Box(Modifier.fillMaxSize().background(Color(0xFF080711))) {
@@ -288,12 +234,9 @@ internal fun PvpMessengerVideoBattleView(
                 opponentAvatar = p2Avatar,
                 opponentLevel = p2Level,
                 exercise = exercise,
-                opponentAngle = shownP2Angle,
-                opponentHint = shownP2Hint,
-                opponentImage = oppImageBitmap,
-                useWebRtcVideo = isWebRtcFlowing,
-                onAttachRemoteRenderer = { vm.attachRemoteRenderer(it) },
-                onDetachRemoteRenderer = { vm.detachRemoteRenderer(it) },
+                opponentAngle = p2Angle,
+                opponentHint = p2Hint,
+                frameBase64 = p2FrameBase64,
                 isFullScreen = true,
                 modifier = Modifier.fillMaxSize()
             )
@@ -305,7 +248,6 @@ internal fun PvpMessengerVideoBattleView(
                 playerAvatar = p1Avatar,
                 selfBitmap = mySelfBitmap,
                 poseFrame = myPoseFrame,
-                jpegFallbackEnabled = jpegFallbackEnabled,
                 onCameraFacingBound = { isFront -> actuallyMirrored = isFront },
                 onAutoFlipCamera = {
                     if (!autoFlippedOnce) {
@@ -313,20 +255,14 @@ internal fun PvpMessengerVideoBattleView(
                         useFrontCamera = !useFrontCamera
                     }
                 },
-                onVideoFrame = { proxy ->
-                    if (!matchEnded && roomId.isNotBlank()) {
-                        vm.pushPvpCameraFrame(proxy)
-                    }
-                },
                 onPoseDetected = { pose, w, h ->
                     counter.update(pose)
                     myPoseFrame = PvpPoseFrame(pose, w, h)
                 },
-                onSelfFrameReady = { bmp, jpegBytes ->
+                onSelfFrameReady = { bmp, b64 ->
                     if (bmp != null) mySelfBitmap = bmp
-                    if (!matchEnded && roomId.isNotBlank() && jpegBytes.isNotEmpty()) {
-                        vm.sendPvpFrame(jpegBytes)
-                    }
+                    myLatestFrameBase64 = b64
+                    myFrameSeq += 1
                 },
                 isFullScreen = true,
                 modifier = Modifier.fillMaxSize()
@@ -342,7 +278,7 @@ internal fun PvpMessengerVideoBattleView(
                 .statusBarsPadding()
                 .padding(horizontal = 14.dp, vertical = 10.dp)
         ) {
-            // Hàng 1: Rời phòng (Hủy trận & báo kết quả ngay) - Đồng hồ đếm ngược - Live Call & RTT
+            // Hàng 1: Rời phòng (Hủy trận & báo kết quả ngay) - Đồng hồ đếm ngược - Live Call
             Row(
                 Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -371,64 +307,21 @@ internal fun PvpMessengerVideoBattleView(
                     Box(Modifier.size(8.dp).clip(CircleShape).background(if (isUrgent) Color.White else C.Green))
                     Spacer(Modifier.width(8.dp))
                     Text(
-                        text = String.format(java.util.Locale.US, "00:%02d", remainingSec),
+                        text = String.format(Locale.US, "00:%02d", remainingSec),
                         color = Color.White,
                         fontWeight = FontWeight.Black,
                         fontSize = 19.sp
                     )
                 }
 
-                val rtt = liveState.rttMs
-                val rttPart = if (liveState.connected && rtt >= 0) "$rtt ms" else "—"
-                val isCloudRoom = roomId.startsWith("vigil_room_")
-                val isCloudNegotiating = isCloudRoom &&
-                    !isWebRtcFlowing &&
-                    videoState.status != PvpVideoStatus.FAILED
-                val fpsPart = when {
-                    isWebRtcFlowing -> "${videoState.inboundFps} fps"
-                    isCloudNegotiating && jpegInboundFps == 0 -> "đang kết nối…"
-                    else -> "$jpegInboundFps fps"
-                }
-                val metricsText = "📶 $rttPart · 🎥 $fpsPart"
-                val rttColor = when {
-                    !liveState.connected || rtt < 0 -> C.Muted
-                    rtt < 120 -> C.Green
-                    rtt < 300 -> C.Yellow
-                    else -> Color(0xFFEF4444)
-                }
-                val modeTag = when {
-                    isWebRtcFlowing && videoState.status == PvpVideoStatus.CONNECTED_P2P -> "P2P"
-                    isWebRtcFlowing && videoState.status == PvpVideoStatus.CONNECTED_RELAY -> "TURN"
-                    else -> "JPEG"
-                }
-                val modeTagColor = when {
-                    isWebRtcFlowing && videoState.status == PvpVideoStatus.CONNECTED_P2P -> C.Green
-                    isWebRtcFlowing && videoState.status == PvpVideoStatus.CONNECTED_RELAY -> C.Yellow
-                    else -> Color(0xFF94A3B8)
-                }
-                Column(
-                    horizontalAlignment = Alignment.End,
-                    modifier = Modifier
+                Box(
+                    Modifier
                         .clip(RoundedCornerShape(20.dp))
                         .background(Color(0xB3141129))
                         .border(1.dp, C.Green.copy(alpha = 0.4f), RoundedCornerShape(20.dp))
-                        .padding(horizontal = 10.dp, vertical = 4.dp)
+                        .padding(horizontal = 10.dp, vertical = 6.dp)
                 ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text("🟢 LIVE 1v1", color = C.Green, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                        Spacer(Modifier.width(5.dp))
-                        Text(
-                            text = modeTag,
-                            color = modeTagColor,
-                            fontSize = 9.sp,
-                            fontWeight = FontWeight.Black,
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(6.dp))
-                                .background(modeTagColor.copy(alpha = 0.18f))
-                                .padding(horizontal = 5.dp, vertical = 1.dp)
-                        )
-                    }
-                    Text(metricsText, color = rttColor, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                    Text("🟢 LIVE 1v1", color = C.Green, fontSize = 11.sp, fontWeight = FontWeight.Bold)
                 }
             }
 
@@ -489,7 +382,7 @@ internal fun PvpMessengerVideoBattleView(
                                 fontSize = 12.sp
                             )
                             Text(
-                                "$shownP2Score đ · $shownP2Reps rep",
+                                "$p2Score đ · $p2Reps rep",
                                 color = C.Pink,
                                 fontWeight = FontWeight.Black,
                                 fontSize = 13.sp
@@ -556,7 +449,6 @@ internal fun PvpMessengerVideoBattleView(
                     playerAvatar = p1Avatar,
                     selfBitmap = mySelfBitmap,
                     poseFrame = myPoseFrame,
-                    jpegFallbackEnabled = jpegFallbackEnabled,
                     onCameraFacingBound = { isFront -> actuallyMirrored = isFront },
                     onAutoFlipCamera = {
                         if (!autoFlippedOnce) {
@@ -564,20 +456,14 @@ internal fun PvpMessengerVideoBattleView(
                             useFrontCamera = !useFrontCamera
                         }
                     },
-                    onVideoFrame = { proxy ->
-                        if (!matchEnded && roomId.isNotBlank()) {
-                            vm.pushPvpCameraFrame(proxy)
-                        }
-                    },
                     onPoseDetected = { pose, w, h ->
                         counter.update(pose)
                         myPoseFrame = PvpPoseFrame(pose, w, h)
                     },
-                    onSelfFrameReady = { bmp, jpegBytes ->
+                    onSelfFrameReady = { bmp, b64 ->
                         if (bmp != null) mySelfBitmap = bmp
-                        if (!matchEnded && roomId.isNotBlank() && jpegBytes.isNotEmpty()) {
-                            vm.sendPvpFrame(jpegBytes)
-                        }
+                        myLatestFrameBase64 = b64
+                        myFrameSeq += 1
                     },
                     isFullScreen = false,
                     modifier = Modifier.fillMaxSize()
@@ -588,12 +474,9 @@ internal fun PvpMessengerVideoBattleView(
                     opponentAvatar = p2Avatar,
                     opponentLevel = p2Level,
                     exercise = exercise,
-                    opponentAngle = shownP2Angle,
-                    opponentHint = shownP2Hint,
-                    opponentImage = oppImageBitmap,
-                    useWebRtcVideo = isWebRtcFlowing,
-                    onAttachRemoteRenderer = { vm.attachRemoteRenderer(it) },
-                    onDetachRemoteRenderer = { vm.detachRemoteRenderer(it) },
+                    opponentAngle = p2Angle,
+                    opponentHint = p2Hint,
+                    frameBase64 = p2FrameBase64,
                     isFullScreen = false,
                     modifier = Modifier.fillMaxSize()
                 )

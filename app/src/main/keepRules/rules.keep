@@ -10,6 +10,3 @@
 #-keepclassmembers class fqcn.of.javascript.interface.for.webview {
 #   public *;
 #}
-
-# WebRTC native/JNI classes
--keep class org.webrtc.** { *; }
