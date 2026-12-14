@@ -1,0 +1,16 @@
+# Cấu hình deploy server Vigil lên Render.com (gói miễn phí, khu vực Singapore gần Việt Nam).
+# Render đọc file này khi tạo dịch vụ bằng "New > Blueprint" từ repo GitHub.
+services:
+  - type: web
+    name: vigil-mnm-server
+    runtime: node
+    rootDir: server
+    plan: free
+    region: singapore
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /api/health
+    autoDeploy: true
+    envVars:
+      - key: NODE_VERSION
+        value: "20"

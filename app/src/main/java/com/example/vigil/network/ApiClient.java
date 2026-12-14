@@ -41,8 +41,15 @@ import okhttp3.Response;
  * giúp 2 thiết bị Android bất kỳ luôn ghép trận và truyền Video Call 1v1 trực tiếp.
  */
 public class ApiClient {
-    public static String baseUrl = "http://10.0.2.2:3000";
+    /**
+     * Server chính trên Internet (Render.com, khu vực Singapore): mọi điện thoại, dù 4G hay Wi-Fi nào,
+     * đều ghép trận qua đây nên không phụ thuộc ntfy.sh (bị giới hạn 250 tin/ngày mỗi IP).
+     * Được thử ĐẦU TIÊN để 2 máy luôn chọn cùng một server; server trên laptop chỉ dùng khi Render không truy cập được.
+     */
+    public static final String CLOUD_SERVER_URL = "https://vigil-mnm-server.onrender.com";
+    public static String baseUrl = CLOUD_SERVER_URL;
     private static final String[] LOCAL_CANDIDATE_URLS = new String[] {
+            CLOUD_SERVER_URL,
             "http://10.0.2.2:3000",
             "http://192.168.1.152:3000",
             "http://127.0.0.1:3000"
