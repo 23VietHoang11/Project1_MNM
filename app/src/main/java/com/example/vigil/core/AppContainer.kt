@@ -77,22 +77,9 @@ class AppContainer private constructor(app: Application) {
                 playerSession.isLoggedIn = false
             }
         } else {
-            // Mặc định nạp tài khoản mẫu Hachimi nếu chưa đăng ký tài khoản riêng
-            val defaultUser = authRepository.getUserProfile(1)
-            if (defaultUser != null && !defaultUser.isBanned) {
-                playerSession.currentUserId = 1
-                playerSession.name = defaultUser.username
-                playerSession.avatar = defaultUser.avatar
-                playerSession.role = defaultUser.role
-                playerSession.userStatus = defaultUser.status
-                playerSession.lockReason = defaultUser.lockReason
-                playerSession.isLoggedIn = true
-                playerSession.refresh()
-                val (_, canClaim) = questRepository.getWeeklyCheckInRewards(playerSession.currentUserId)
-                if (canClaim) {
-                    playerSession.showQuestScrollDialog = true
-                }
-            }
+            // Chưa có phiên đăng nhập đã lưu -> hiện màn hình Đăng nhập / Đăng ký.
+            // (Muốn dùng tài khoản mẫu Hachimi thì bấm nút đăng nhập nhanh ở màn hình đó.)
+            playerSession.isLoggedIn = false
         }
     }
 
