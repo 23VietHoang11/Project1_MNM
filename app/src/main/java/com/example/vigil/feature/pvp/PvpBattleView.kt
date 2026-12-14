@@ -19,6 +19,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -527,60 +529,56 @@ internal fun PvpMessengerVideoBattleView(
         // =========================================================================
         // D. THANH ĐIỀU KHIỂN CUỘC GỌI PHÍA DƯỚI (MESSENGER CALL BOTTOM DOCK)
         // =========================================================================
-        Column(
+        Box(
             Modifier
                 .align(Alignment.BottomCenter)
                 .fillMaxWidth()
                 .navigationBarsPadding()
-                .padding(horizontal = 14.dp, vertical = 12.dp),
-            horizontalAlignment = Alignment.CenterHorizontally
+                .padding(horizontal = 12.dp, vertical = 8.dp)
         ) {
-            Column(
+            Row(
                 Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(26.dp))
-                    .background(Color(0xE6110E24))
-                    .border(1.dp, Color.White.copy(alpha = 0.15f), RoundedCornerShape(26.dp))
-                    .padding(horizontal = 16.dp, vertical = 14.dp),
-                horizontalAlignment = Alignment.CenterHorizontally
+                    .clip(RoundedCornerShape(22.dp))
+                    .background(Color(0xCC110E24))
+                    .border(1.dp, Color.White.copy(alpha = 0.15f), RoundedCornerShape(22.dp))
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                // Thông tin góc khớp & hướng dẫn AI của bản thân (Tự động nhận diện qua Camera)
-                Row(
-                    Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(Modifier.weight(1f)) {
+                Column(Modifier.weight(1f)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(
-                            "🤖 AI CAMERA TỰ ĐỘNG ĐẾM REP · ${exercise.label.uppercase()} (${durationSec}S)",
-                            color = C.Blue,
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.Black
+                            "$p1Reps REP",
+                            color = C.Yellow,
+                            fontWeight = FontWeight.Black,
+                            fontSize = 18.sp,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis
                         )
-                        Spacer(Modifier.height(2.dp))
+                        Spacer(Modifier.width(8.dp))
                         Text(
-                            "${counter.hint} · Góc khớp: ${counter.angleNow}°",
-                            color = C.Text,
-                            fontSize = 12.sp
+                            "${counter.angleNow}°",
+                            color = C.Muted,
+                            fontSize = 11.sp,
+                            maxLines = 1,
+                            softWrap = false
                         )
                     }
                     Text(
-                        "$p1Reps REP",
-                        color = C.Yellow,
-                        fontWeight = FontWeight.Black,
-                        fontSize = 22.sp,
+                        counter.hint,
+                        color = C.Text,
+                        fontSize = 11.sp,
                         maxLines = 1,
-                        softWrap = false,
                         overflow = TextOverflow.Ellipsis
                     )
                 }
 
-                Spacer(Modifier.height(12.dp))
+                Spacer(Modifier.width(8.dp))
 
                 // Hàng nút điều khiển Video Call chuẩn Messenger (Đổi Cam, Đổi Khung, Kết Thúc)
                 Row(
-                    Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceEvenly,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     // Nút Đổi Camera Trước/Sau
@@ -625,21 +623,16 @@ private fun CallControlButton(
     bgColor: Color,
     onClick: () -> Unit
 ) {
-    Column(
-        horizontalAlignment = Alignment.CenterHorizontally,
-        modifier = Modifier.clickable { onClick() }
+    Box(
+        Modifier
+            .size(40.dp)
+            .clip(CircleShape)
+            .background(bgColor)
+            .border(1.dp, Color.White.copy(alpha = 0.2f), CircleShape)
+            .semantics { contentDescription = label }
+            .clickable { onClick() },
+        contentAlignment = Alignment.Center
     ) {
-        Box(
-            Modifier
-                .size(46.dp)
-                .clip(CircleShape)
-                .background(bgColor)
-                .border(1.dp, Color.White.copy(alpha = 0.2f), CircleShape),
-            contentAlignment = Alignment.Center
-        ) {
-            Text(icon, fontSize = 20.sp)
-        }
-        Spacer(Modifier.height(4.dp))
-        Text(label, color = C.Text, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+        Text(icon, fontSize = 17.sp)
     }
 }

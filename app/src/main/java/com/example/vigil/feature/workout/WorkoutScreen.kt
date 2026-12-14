@@ -26,6 +26,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -362,41 +363,51 @@ fun WorkoutScreen(
             Modifier
                 .align(Alignment.BottomCenter)
                 .fillMaxWidth()
-                .background(Color(0xCC0D0B1E))
+                .clip(RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp))
+                .background(Color(0xB30D0B1E))
                 .navigationBarsPadding()
-                .padding(20.dp),
+                .padding(horizontal = 16.dp, vertical = 10.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            if (exercise == Exercise.PLANK)
+            Row(
+                Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
                 Text(
-                    "${counter.holdSeconds}s",
+                    if (exercise == Exercise.PLANK) "${counter.holdSeconds}s" else "${counter.reps}",
                     color = C.Yellow,
-                    fontSize = 60.sp,
+                    fontSize = 40.sp,
                     fontWeight = FontWeight.Black,
                     maxLines = 1,
                     softWrap = false,
                     overflow = TextOverflow.Ellipsis
                 )
-            else
-                Text(
-                    "${counter.reps}",
-                    color = C.Yellow,
-                    fontSize = 68.sp,
-                    fontWeight = FontWeight.Black,
-                    maxLines = 1,
-                    softWrap = false,
-                    overflow = TextOverflow.Ellipsis
-                )
+                Spacer(Modifier.width(12.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        counter.hint,
+                        color = C.Text,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        "Góc ${counter.angleNow}° · ${session.attackDamage} DMG (+${session.bonusStr})",
+                        color = C.Muted,
+                        fontSize = 11.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
 
-            Text(counter.hint, color = C.Text, fontSize = 16.sp, fontWeight = FontWeight.Medium)
-            Text("Góc khớp: ${counter.angleNow}° · Sát thương: ${session.attackDamage} DMG (+${session.bonusStr} từ trang bị)", color = C.Muted, fontSize = 12.sp)
-
-            Spacer(Modifier.height(14.dp))
+            Spacer(Modifier.height(8.dp))
 
             if (isGuildBoss) {
                 // CHẾ ĐỘ BOSS THẾ GIỚI BANG HỘI: Mỗi rep đều đóng góp sát thương thực tế
                 if (counter.score > 0) {
-                    BigButton("🔥 GÓP SÁT THƯƠNG BANG HỘI (-$totalDamageDealt DMG)", C.Orange, Color.White) {
+                    CompactActionButton("🔥 GÓP SÁT THƯƠNG BANG HỘI (-$totalDamageDealt DMG)", C.Orange) {
                         guildVm?.attackGuildBoss(
                             score = counter.score,
                             exercise = exercise,
@@ -404,40 +415,46 @@ fun WorkoutScreen(
                         )
                         onClose()
                     }
-                    Spacer(Modifier.height(8.dp))
+                    Spacer(Modifier.height(4.dp))
                     Text(
                         "Đã hoàn thành ${counter.score} rep · Gây $totalDamageDealt sát thương lên Boss Bang Hội",
                         color = Color(0xFFFFD166),
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Bold
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 } else {
                     Box(
                         Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(18.dp))
+                            .clip(RoundedCornerShape(14.dp))
                             .background(Color(0xFF231E3D))
-                            .padding(vertical = 14.dp),
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
                         contentAlignment = Alignment.Center
                     ) {
                         Text(
                             "Tập ít nhất 1 rep để góp sát thương diệt trùm!",
                             color = C.Muted,
                             fontWeight = FontWeight.Bold,
-                            fontSize = 14.sp
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
-                    Spacer(Modifier.height(8.dp))
+                    Spacer(Modifier.height(4.dp))
                     Text(
                         "Rời trận khiêu chiến",
                         color = Color(0xFF7E789B),
-                        fontSize = 12.sp,
+                        fontSize = 11.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.clickable { onClose() }
                     )
                 }
             } else if (isFreeTraining) {
                 // CHẾ ĐỘ TẬP TỰ DO: Không nhận phần thưởng
-                BigButton("✅ HOÀN THÀNH TẬP LUYỆN (${counter.score} REP)", C.Blue, Color.White) {
+                CompactActionButton("✅ HOÀN THÀNH TẬP LUYỆN (${counter.score} REP)", C.Blue) {
                     vm.finishWorkout(
                         exercise = exercise,
                         score = counter.score,
@@ -447,15 +464,17 @@ fun WorkoutScreen(
                     )
                     onClose()
                 }
-                Spacer(Modifier.height(8.dp))
+                Spacer(Modifier.height(4.dp))
                 Text(
                     "Tập tự do không nhận thưởng vàng, kinh nghiệm và vật phẩm",
                     color = Color(0xFF7E789B),
-                    fontSize = 12.sp
+                    fontSize = 11.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
             } else if (isDefeated) {
                 // CHỈ KHI ĐÁNH BẠI MỚI NHẬN ĐƯỢC PHẦN THƯỞNG
-                BigButton("🎉 K.O! NHẬN CHIẾN LỢI PHẨM", C.Orange, Color.White) {
+                CompactActionButton("🎉 K.O! NHẬN CHIẾN LỢI PHẨM", C.Orange) {
                     vm.finishWorkout(
                         exercise = exercise,
                         score = counter.score,
@@ -471,28 +490,59 @@ fun WorkoutScreen(
                     Box(
                         Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(18.dp))
+                            .clip(RoundedCornerShape(14.dp))
                             .background(Color(0xFF231E3D))
-                            .padding(vertical = 14.dp),
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
                         contentAlignment = Alignment.Center
                     ) {
                         Text(
                             "⚔️ Quái vật còn $currentHp HP (${(hpProgress * 100).toInt()}%) · Đã đánh ${counter.reps} rep",
                             color = C.Muted,
                             fontWeight = FontWeight.Bold,
-                            fontSize = 14.sp
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
-                    Spacer(Modifier.height(8.dp))
+                    Spacer(Modifier.height(4.dp))
                     Text(
                         "Bỏ chạy (Không nhận thưởng)",
                         color = Color(0xFF7E789B),
-                        fontSize = 12.sp,
+                        fontSize = 11.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.clickable { onClose() }
                     )
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun CompactActionButton(
+    text: String,
+    color: Color,
+    onClick: () -> Unit
+) {
+    Box(
+        Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(color)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 11.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = text,
+            color = Color.White,
+            fontSize = 15.sp,
+            fontWeight = FontWeight.Bold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            textAlign = TextAlign.Center
+        )
     }
 }
 
