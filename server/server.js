@@ -2190,5 +2190,29 @@ initDatabase().then(() => {
         console.log(`🌐 Từ thiết bị thật cùng Wifi: http://192.168.1.152:${PORT}`);
         console.log(`====================================================`);
         startPublicTunnel();
+        startKeepAlive();
     });
 });
+
+/**
+ * Giữ server luôn thức trên Render gói Free (gói này cho server ngủ sau 15 phút không có ai truy cập).
+ * Render tự đặt biến RENDER_EXTERNAL_URL (vd https://vigil-mnm-server.onrender.com); server tự gọi
+ * /api/health qua địa chỉ công khai đó mỗi 10 phút nên Render luôn thấy có truy cập.
+ * Chạy trên laptop thì không có biến này nên không làm gì. Đặt KEEP_ALIVE=off để tắt.
+ */
+function startKeepAlive() {
+    const baseUrl = process.env.RENDER_EXTERNAL_URL || process.env.KEEP_ALIVE_URL;
+    if (!baseUrl || process.env.KEEP_ALIVE === 'off' || typeof fetch !== 'function') return;
+    const target = baseUrl.replace(/\/+$/, '') + '/api/health';
+    const ping = async () => {
+        try {
+            const res = await fetch(target, { headers: { 'User-Agent': 'vigil-keep-alive' } });
+            console.log(`[KeepAlive] ${new Date().toISOString()} ${target} -> ${res.status}`);
+        } catch (e) {
+            console.log(`[KeepAlive] Lỗi khi gọi ${target}: ${e.message}`);
+        }
+    };
+    console.log(`[KeepAlive] Tự gọi ${target} mỗi 10 phút để server không ngủ.`);
+    const everyMs = Number(process.env.KEEP_ALIVE_INTERVAL_MS) || 10 * 60 * 1000;
+    setInterval(ping, everyMs);
+}
