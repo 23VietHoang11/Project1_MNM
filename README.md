@@ -91,7 +91,6 @@ graph TD
     end
 
     subgraph DataTier ["Data & Admin Tier"]
-        Server --> MySQL[("MySQL / MariaDB Database")]
         Mock --> SQLiteDB[("SQLite vigil_local.db")]
         AdminWeb["Web Admin Dashboard (/admin)"] --> Server
     end
