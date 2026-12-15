@@ -167,8 +167,6 @@ Project1_MNM/
 
 ## Đóng góp & Phát triển
 
-Chúng tôi hoan nghênh mọi đóng góp từ cộng đồng nhằm nâng cao trải nghiệm ứng dụng:
-
 1. **Fork** repository về tài khoản cá nhân.
 2. Tạo nhánh tính năng mới:
    ```bash
@@ -183,12 +181,6 @@ Chúng tôi hoan nghênh mọi đóng góp từ cộng đồng nhằm nâng cao 
    git push origin feature/ten-tinh-nang-moi
    ```
 5. Mở **Pull Request** trên repository gốc và điền đầy đủ thông tin theo mẫu.
-
----
-
-## Giấy phép (License)
-
-Dự án được phát hành theo giấy phép nguồn mở **MIT License**. Bạn có thể tự do nghiên cứu, tùy biến và phát triển tiếp vì mục đích học tập và cộng đồng.
 
 ---
 
